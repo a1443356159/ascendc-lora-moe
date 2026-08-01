@@ -1,0 +1,60 @@
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# This file is a part of the vllm-ascend project.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+"""Configuration for the CPU MoE offload MVP."""
+
+from dataclasses import dataclass
+
+from vllm_ascend import envs
+
+TORCH_REFERENCE_BACKEND = "torch_reference"
+
+
+@dataclass(frozen=True)
+class CpuMoEOffloadConfig:
+    """Process-level configuration for CPU-resident routed experts."""
+
+    enabled: bool = False
+    backend: str = TORCH_REFERENCE_BACKEND
+    resident_npu_experts: int = 0
+    log_timings: bool = False
+
+    @classmethod
+    def from_env(cls) -> "CpuMoEOffloadConfig":
+        enabled = envs.VLLM_ASCEND_CPU_MOE_OFFLOAD
+        if not enabled:
+            return cls()
+
+        config = cls(
+            enabled=True,
+            backend=envs.VLLM_ASCEND_CPU_MOE_BACKEND,
+            resident_npu_experts=envs.VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS,
+            log_timings=envs.VLLM_ASCEND_CPU_MOE_LOG_TIMINGS,
+        )
+        config.validate_mvp()
+        return config
+
+    def validate_mvp(self) -> None:
+        if self.backend != TORCH_REFERENCE_BACKEND:
+            raise ValueError(
+                f"CPU MoE offload MVP supports backend={TORCH_REFERENCE_BACKEND!r}, got {self.backend!r}"
+            )
+        if self.resident_npu_experts != 0:
+            raise ValueError(
+                "CPU MoE offload MVP requires resident_npu_experts=0, "
+                f"got {self.resident_npu_experts}"
+            )

@@ -1,0 +1,168 @@
+#
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# This file is a part of the vllm-ascend project.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
+from vllm_ascend.ops.fused_moe.cpu_offload.method import validate_cpu_moe_offload_layer
+from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
+
+CPU_MOE_ENV_NAMES = (
+    "VLLM_ASCEND_CPU_MOE_OFFLOAD",
+    "VLLM_ASCEND_CPU_MOE_BACKEND",
+    "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
+    "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
+)
+
+
+def _clear_cpu_moe_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in CPU_MOE_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _make_supported_layer() -> SimpleNamespace:
+    moe_parallel_config = SimpleNamespace(enable_eplb=False)
+    moe_config = SimpleNamespace(
+        tp_size=1,
+        ep_size=1,
+        dp_size=1,
+        pcp_size=1,
+        sp_size=1,
+        has_bias=False,
+        is_act_and_mul=True,
+        moe_parallel_config=moe_parallel_config,
+    )
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["Qwen3VLMoeForConditionalGeneration"]),
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+    )
+    vllm_config = SimpleNamespace(
+        model_config=model_config,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        speculative_config=None,
+        lora_config=None,
+    )
+    return SimpleNamespace(
+        vllm_config=vllm_config,
+        moe_config=moe_config,
+        quant_config=None,
+        params_dtype=torch.bfloat16,
+        activation=MoEActivation.SILU,
+        apply_router_weight_on_input=False,
+        custom_routing_function=None,
+        e_score_correction_bias=None,
+        swiglu_limit=0.0,
+        top_k=8,
+        hidden_size=2048,
+    )
+
+
+def _validate_supported_layer(layer: SimpleNamespace, **overrides) -> None:
+    arguments = {
+        "num_experts": 128,
+        "intermediate_size": 768,
+        "shared_experts": None,
+        "num_shared_experts": 0,
+        "tid2eid": None,
+        "multistream_overlap_gate": False,
+    }
+    arguments.update(overrides)
+    validate_cpu_moe_offload_layer(layer, CpuMoEOffloadConfig(enabled=True), **arguments)
+
+
+def test_config_is_disabled_by_default(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+
+    assert CpuMoEOffloadConfig.from_env() == CpuMoEOffloadConfig()
+
+
+def test_disabled_config_ignores_inactive_backend_values(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "not_registered")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS", "not_an_integer")
+
+    assert not CpuMoEOffloadConfig.from_env().enabled
+
+
+def test_offload_flag_rejects_values_outside_zero_or_one(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "2")
+
+    with pytest.raises(ValueError, match="must be 0 or 1"):
+        CpuMoEOffloadConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "error"),
+    [
+        ("VLLM_ASCEND_CPU_MOE_BACKEND", "not_registered", "supports backend"),
+        ("VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS", "1", "resident_npu_experts=0"),
+    ],
+)
+def test_enabled_config_rejects_unimplemented_options(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    value: str,
+    error: str,
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ValueError, match=error):
+        CpuMoEOffloadConfig.from_env()
+
+
+def test_expert_placement_supports_all_cpu_and_future_hybrid_layouts():
+    all_cpu = ExpertPlacement.from_resident_count(num_experts=4, resident_npu_experts=0)
+    hybrid = ExpertPlacement.from_resident_count(num_experts=4, resident_npu_experts=2)
+
+    assert all_cpu.cpu_experts == (0, 1, 2, 3)
+    assert all_cpu.npu_experts == ()
+    assert hybrid.cpu_experts == (2, 3)
+    assert hybrid.npu_experts == (0, 1)
+    assert hybrid.is_cpu_expert(3)
+    assert not hybrid.is_cpu_expert(1)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "overrides", "error"),
+    [
+        (lambda layer: setattr(layer, "quant_config", object()), {}, "unquantized"),
+        (lambda layer: setattr(layer.moe_config, "tp_size", 2), {}, "parallel sizes"),
+        (lambda layer: setattr(layer.moe_config, "ep_size", 2), {}, "parallel sizes"),
+        (lambda layer: setattr(layer.moe_config, "has_bias", True), {}, "expert bias"),
+        (lambda layer: setattr(layer, "activation", MoEActivation.GELU), {}, "SiLU/SwiGLU"),
+        (lambda layer: None, {"shared_experts": torch.nn.Identity()}, "shared experts"),
+        (lambda layer: None, {"multistream_overlap_gate": True}, "duplicate routing"),
+    ],
+)
+def test_layer_guards_reject_unsupported_mvp_configurations(mutation, overrides, error: str):
+    layer = _make_supported_layer()
+    mutation(layer)
+
+    with pytest.raises(ValueError, match=error):
+        _validate_supported_layer(layer, **overrides)
+
+
+def test_layer_guards_accept_supported_mvp_configuration():
+    _validate_supported_layer(_make_supported_layer())

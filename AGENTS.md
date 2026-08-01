@@ -417,3 +417,38 @@ Before merging, verify:
 - [vLLM Hardware Plugin RFC](https://github.com/vllm-project/vllm/issues/11162)
 - [Documentation](https://docs.vllm.ai/projects/ascend/en/latest/)
 - [Contributors Guide](https://docs.vllm.ai/projects/ascend/en/latest/community/contributors.html)
+
+---
+
+## Qwen3-VL CPU MoE Offload MVP
+
+These additional rules apply to the Qwen3-VL-30B-A3B-Instruct CPU MoE
+offload work on the `feature/qwen3-vl-cpu-moe-offload-mvp` branch.
+
+- Read `/root/lyt/docs/qwen3-vl-a3b-ascend-cpu-moe-project-handoff.md`
+  and `/root/lyt/docs/qwen3-vl-a3b-cpu-moe-offload-mvp-plan.md` in full
+  before changing code.
+- Keep the MVP disabled by default. When it is disabled, the existing Ascend
+  MoE weight-loading and execution paths must remain unchanged.
+- Limit the MVP to one NPU, TP=1, EP=1, PP=1, eager execution, unquantized
+  BF16 expert weights, SiLU/SwiGLU, no expert bias, no shared experts, and
+  zero resident NPU experts. Reject unsupported configurations explicitly.
+- Run router and Top-K selection exactly once on NPU. The CPU backend accepts
+  selected expert IDs and weights; it must not perform routing itself.
+- Keep CPU expert weights in `[E, 2I, H]` and `[E, H, I]` layout and never run
+  Ascend NZ format conversion on them.
+- Store CPU expert weights as BF16. FP32 conversion is permitted only for the
+  currently active expert during reference computation; never retain a full
+  FP32 copy of model expert weights.
+- Preserve an explicit `ExpertPlacement` abstraction and a replaceable CPU
+  backend interface even though the MVP places every routed expert on CPU.
+- Do not modify `/root/lyt/vllm-0.22.1` unless source evidence shows that the
+  plugin boundary cannot support correct weight creation or loading. Explain
+  the reason and impact to the user before any vLLM core change.
+- Do not install packages, rebuild either repository, start model services,
+  initialize CANN, or run NPU tests without explicit user authorization.
+  CPU-only unit tests and static checks directly related to the change are
+  allowed.
+- Do not commit or push unless the user explicitly authorizes it. Keep logical
+  changes commit-ready and provide a Conventional Commit message with sign-off
+  for each proposed commit.

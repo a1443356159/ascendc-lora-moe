@@ -34,6 +34,11 @@ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.eplb.core.eplb_utils import init_eplb_config
 from vllm_ascend.flash_common3_context import get_flash_common3_context, set_flash_common3_context
+from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
+from vllm_ascend.ops.fused_moe.cpu_offload.method import (
+    AscendCpuOffloadFusedMoEMethod,
+    validate_cpu_moe_offload_layer,
+)
 from vllm_ascend.ops.fused_moe.experts_selector import select_experts, zero_experts_compute
 from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedExpertsResult, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_runtime_args import build_fused_experts_input
@@ -361,7 +366,28 @@ class AscendFusedMoE(FusedMoE):
 
         self.tid2eid = tid2eid
 
-        if self.quant_config is None:
+        cpu_offload_config = CpuMoEOffloadConfig.from_env()
+        cpu_offload_multistream_gate = (
+            get_ascend_config().multistream_overlap_gate if cpu_offload_config.enabled else False
+        )
+        validate_cpu_moe_offload_layer(
+            self,
+            cpu_offload_config,
+            num_experts=num_experts,
+            intermediate_size=intermediate_size,
+            shared_experts=self._shared_experts,
+            num_shared_experts=num_shared_experts,
+            tid2eid=tid2eid,
+            multistream_overlap_gate=cpu_offload_multistream_gate,
+        )
+
+        if cpu_offload_config.enabled:
+            self.quant_method = AscendCpuOffloadFusedMoEMethod(
+                self.moe_config,
+                config=cpu_offload_config,
+                tid2eid=self.tid2eid,
+            )
+        elif self.quant_config is None:
             self.quant_method = AscendUnquantizedFusedMoEMethod(self.moe_config, tid2eid=self.tid2eid)
         else:
             self.quant_method = self.quant_config.get_quant_method(self, self.layer_name, tid2eid=self.tid2eid)

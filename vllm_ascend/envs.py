@@ -25,6 +25,13 @@ from typing import Any
 # The begin-* and end* here are used by the documentation generator
 # to extract the used env vars.
 
+
+def _parse_boolean_flag(name: str, default: str) -> bool:
+    value = os.getenv(name, default)
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
+
 # begin-env-vars-definition
 
 env_variables: dict[str, Callable[[], Any]] = {
@@ -110,6 +117,22 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Whether to offload routed MoE experts to CPU. The MVP is disabled by
+    # default, accepts 0 or 1, and is not sensitive.
+    "VLLM_ASCEND_CPU_MOE_OFFLOAD": lambda: _parse_boolean_flag("VLLM_ASCEND_CPU_MOE_OFFLOAD", "0"),
+    # CPU MoE backend name. The MVP supports only "torch_reference". The
+    # default is "torch_reference", and the value is not sensitive.
+    "VLLM_ASCEND_CPU_MOE_BACKEND": lambda: os.getenv("VLLM_ASCEND_CPU_MOE_BACKEND", "torch_reference"),
+    # Number of routed experts kept resident on NPU. The MVP supports only 0.
+    # The default is 0, and the value is not sensitive.
+    "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS": lambda: int(
+        os.getenv("VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS", "0")
+    ),
+    # Whether to log CPU MoE transfer and compute timings. The MVP accepts 0
+    # or 1, defaults to 0, and the value is not sensitive.
+    "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS": lambda: _parse_boolean_flag(
+        "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS", "0"
+    ),
 }
 
 # end-env-vars-definition
