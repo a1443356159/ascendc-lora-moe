@@ -5,6 +5,9 @@ single-request performance measurements of the CPU MoE offload MVP. It loads the
 model once, runs the selected workload sequentially, and writes machine-readable
 results after every request.
 
+The workload is text-only. The runner initializes Qwen3-VL with
+`language_model_only=True`, so image/video encoder cache profiling is skipped.
+
 ## Scope
 
 The offload mode is restricted to the MVP configuration:
@@ -128,6 +131,33 @@ python benchmarks/cpu_moe_offload/run_offline.py \
 
 `ignore_eos=True` is used only for performance cases so their requested output
 length is stable. Correctness prompts respect EOS.
+
+## Startup profiling budget
+
+The default vLLM `LLM` configuration can profile thousands of language-model
+tokens during startup. That is prohibitively slow when every routed expert uses
+the CPU reference backend. This runner instead uses:
+
+| Selected workload | Default `max_num_batched_tokens` |
+| --- | ---: |
+| correctness only | 128 |
+| p0 only | 128 |
+| any larger performance case | at most 1024 |
+
+Long prompts are handled through chunked prefill. Override the budget when a
+specific scheduler configuration is part of the measurement:
+
+```bash
+python benchmarks/cpu_moe_offload/run_offline.py \
+  --model "${CPU_MOE_MODEL}" \
+  --mode offload \
+  --suite long \
+  --max-num-batched-tokens 2048
+```
+
+Offload mode also forces `VLLM_BATCH_INVARIANT=0`: the current Ascend
+batch-invariant linear path only accepts 2D inputs and is not compatible with
+the Qwen3-VL CPU MoE MVP.
 
 ## Full-NPU reference
 

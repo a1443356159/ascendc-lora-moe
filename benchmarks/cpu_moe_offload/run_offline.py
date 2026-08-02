@@ -31,6 +31,7 @@ from common import (  # noqa: E402
     case_to_dict,
     evaluate_correctness,
     parse_benchmark_cases,
+    resolve_max_num_batched_tokens,
     suite_runs_correctness,
     summarize_records,
 )
@@ -115,6 +116,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pipeline-parallel-size", type=int, default=1)
     parser.add_argument("--enable-expert-parallel", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=18432)
+    parser.add_argument(
+        "--max-num-batched-tokens",
+        type=int,
+        help=(
+            "Startup profiling and scheduler token budget. Defaults to 128 for "
+            "correctness-only runs and at most 1024 when performance cases are selected."
+        ),
+    )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     parser.add_argument("--dtype", default="auto")
     parser.add_argument("--seed", type=int, default=0)
@@ -144,6 +153,7 @@ def configure_environment(args: argparse.Namespace) -> None:
         if args.enable_expert_parallel:
             raise ValueError("CPU MoE offload MVP requires expert parallelism to be disabled")
         os.environ["VLLM_ASCEND_CPU_MOE_OFFLOAD"] = "1"
+        os.environ["VLLM_BATCH_INVARIANT"] = "0"
         os.environ.setdefault("VLLM_ASCEND_CPU_MOE_BACKEND", "torch_reference")
         os.environ.setdefault("VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS", "0")
     else:
@@ -437,6 +447,9 @@ def print_plan(args: argparse.Namespace, cases: tuple[BenchmarkCase, ...]) -> No
     plan = {
         "mode": args.mode,
         "suite": args.suite,
+        "language_model_only": True,
+        "max_num_batched_tokens": args.max_num_batched_tokens,
+        "enable_chunked_prefill": True,
         "run_correctness": suite_runs_correctness(args.suite),
         "correctness_cases": [case_to_dict(case) for case in CORRECTNESS_CASES],
         "performance_cases": [case_to_dict(case) for case in cases],
@@ -450,6 +463,9 @@ def print_plan(args: argparse.Namespace, cases: tuple[BenchmarkCase, ...]) -> No
 def main() -> int:
     args = parse_args()
     cases = parse_benchmark_cases(args.suite, args.cases, args.allow_p5)
+    args.max_num_batched_tokens = resolve_max_num_batched_tokens(
+        cases, args.max_num_batched_tokens
+    )
     configure_environment(args)
     required_context = max((case.input_tokens + case.output_tokens for case in cases), default=0)
     if required_context > args.max_model_len:
@@ -479,12 +495,15 @@ def main() -> int:
             enforce_eager=True,
             enable_prefix_caching=False,
             max_num_seqs=1,
+            max_num_batched_tokens=args.max_num_batched_tokens,
+            enable_chunked_prefill=True,
             max_model_len=args.max_model_len,
             gpu_memory_utilization=args.gpu_memory_utilization,
             dtype=args.dtype,
             seed=args.seed,
             trust_remote_code=args.trust_remote_code,
             disable_log_stats=False,
+            language_model_only=True,
         )
         model_load_seconds = time.perf_counter() - load_started
     model_load_peak_rss_gib = load_memory_sampler.peak_rss_bytes / (1024**3)

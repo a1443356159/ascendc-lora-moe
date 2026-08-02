@@ -62,6 +62,9 @@ BENCHMARK_CASES = {
     "p5": BenchmarkCase("p5", 16384, 1024, 0, 1, "target throughput"),
 }
 
+CORRECTNESS_MAX_NUM_BATCHED_TOKENS = 128
+PERFORMANCE_MAX_NUM_BATCHED_TOKENS = 1024
+
 
 SUITE_CASES = {
     "correctness": (),
@@ -98,6 +101,20 @@ def parse_benchmark_cases(
 
 def suite_runs_correctness(suite: str) -> bool:
     return suite in ("correctness", "smoke", "all")
+
+
+def resolve_max_num_batched_tokens(
+    cases: Sequence[BenchmarkCase],
+    override: int | None,
+) -> int:
+    if override is not None:
+        if override <= 0:
+            raise ValueError("max_num_batched_tokens must be positive")
+        return override
+    if not cases:
+        return CORRECTNESS_MAX_NUM_BATCHED_TOKENS
+    largest_input = max(case.input_tokens for case in cases)
+    return min(PERFORMANCE_MAX_NUM_BATCHED_TOKENS, largest_input)
 
 
 def build_repeated_token_prompt(

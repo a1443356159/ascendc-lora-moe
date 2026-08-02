@@ -55,6 +55,23 @@ def test_parse_cases_guards_expensive_p5():
     assert [case.name for case in cases] == ["p5"]
 
 
+def test_profile_token_budget_is_small_and_suite_aware():
+    assert COMMON.resolve_max_num_batched_tokens((), override=None) == 128
+
+    p0 = COMMON.parse_benchmark_cases("correctness", "p0", allow_p5=False)
+    assert COMMON.resolve_max_num_batched_tokens(p0, override=None) == 128
+
+    smoke = COMMON.parse_benchmark_cases("smoke", None, allow_p5=False)
+    assert COMMON.resolve_max_num_batched_tokens(smoke, override=None) == 1024
+
+
+def test_profile_token_budget_allows_a_positive_override():
+    assert COMMON.resolve_max_num_batched_tokens((), override=256) == 256
+
+    with pytest.raises(ValueError, match="must be positive"):
+        COMMON.resolve_max_num_batched_tokens((), override=0)
+
+
 def test_latency_metrics_use_engine_timestamps():
     request_metrics = SimpleNamespace(
         first_token_latency=2.0,
