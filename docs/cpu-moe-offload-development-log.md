@@ -244,7 +244,7 @@ git diff --check
 
 未执行：Python 单元测试、模型加载、离线权重转换和 NPU 测试；本提交只修改文档与开发规则。
 
-### `THIS COMMIT` — `feat(moe): add persistent FP32 CPU expert weights`
+### `ed628dc3` — `feat(moe): add persistent FP32 CPU expert weights`
 
 目标：将 CPU routed experts 离线转换并持久化为 FP32，运行时直接读取 FP32
 expert 权重，消除每个 token 的 BF16→FP32 完整权重转换；NPU 侧模型继续使用
@@ -310,8 +310,44 @@ CPU profile 对照。以上大文件写入和 NPU 测试等待用户明确执行
 
 ## 下一阶段
 
-1. 从当前 FP32 sidecar 基线建立 packed NEON backend 分支。
-2. 将独立 benchmark 中验证过的 GEMV、动态 M GEMM 和 weight packing 接入
-   vLLM Ascend C++ extension。
+## `feature/cpu-moe-packed-neon-backend`
+
+### `THIS COMMIT` — `perf(moe): add standalone packed CPU kernels`
+
+目标：将独立 benchmark 中验证过的 Kunpeng 920 GEMV/GEMM 内核引入仓库，同时避免
+因 CPU-only 修改触发完整的 vLLM Ascend/CANN 算子构建。
+
+主要变化：
+
+- 新增持久化 `[N/4,K,4]` FP32 权重布局、M=1 的 1x16 NEON GEMV、动态 M GEMM
+  以及用于外层 expert parallel 的串行入口；
+- M>1 路径使用 MC=120、KC=512、NC=192 和动态 M micro-kernel，保留 benchmark
+  已验证的分块策略；
+- 新增 PyTorch custom op：`cpu_moe_pack_weight` 和 `cpu_moe_packed_gemm`；
+- 新增独立构建入口 `tools/build_cpu_moe_extension.py`。它只编译两个 CPU 源文件并
+  生成 `vllm_ascend/_cpu_moe_ext*.so`，不依赖 torch-npu/CANN，也不重新编译主
+  `vllm_ascend_C`；
+- 新增显式 extension loader。未构建、非 AArch64 或 operator 注册失败时均给出
+  fail-closed 错误；默认 reference backend 不加载该二进制；
+- 当前 `.so` 是本机生成物，不纳入 Git；容器重建后需重新执行独立构建命令。
+
+验证：
+
+```text
+独立扩展 build_ext --inplace：通过，约 30 秒
+代表性 shape 手工验证：(M,N,K)=(1,1536,2048)、(11,1536,2048)、
+  (12,1536,2048)、(13,2048,768)、(121,192,128)
+最大绝对误差：M=1 为 3.74e-4，其余测试 shape 为 0
+pytest test_packed_extension.py：11 passed，14 个既有 warning
+git diff --check：通过
+```
+
+未执行 NPU 测试、完整模型加载或性能 profile；本提交只建立 CPU kernel 和独立
+二进制边界。
+
+## 下一阶段
+
+1. 新增显式 `packed_neon` backend，并要求使用 FP32 sidecar。
+2. 加载每层 sidecar 后一次性打包 W13/W2，运行时不再转换或重排权重。
 3. 实现一次 C++ 调用内的 expert dispatch、专家间并行、SwiGLU 和无竞争归并。
 4. 使用真实 sidecar 做 optimized/reference correctness 和重复 profile 对照。
