@@ -32,6 +32,7 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
     "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
     "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
+    "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH",
 )
 
 
@@ -127,6 +128,28 @@ def test_enabled_config_reads_detailed_profile_flag(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED", "1")
 
     assert CpuMoEOffloadConfig.from_env().profile_detailed
+
+
+def test_enabled_config_reads_existing_fp32_sidecar_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(tmp_path))
+
+    assert CpuMoEOffloadConfig.from_env().fp32_weights_path == str(tmp_path)
+
+
+def test_enabled_config_rejects_missing_fp32_sidecar_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    missing_path = tmp_path / "missing"
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(missing_path))
+
+    with pytest.raises(ValueError, match="must be an existing sidecar directory"):
+        CpuMoEOffloadConfig.from_env()
 
 
 @pytest.mark.parametrize(

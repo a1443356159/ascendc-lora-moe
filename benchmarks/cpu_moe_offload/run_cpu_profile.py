@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-"""Single-request HPC profiler for the CPU MoE torch reference backend."""
+"""Repeated-request HPC profiler for the CPU MoE torch reference backend."""
 
 from __future__ import annotations
 
@@ -24,7 +24,9 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from common import build_repeated_token_prompt, calculate_latency_metrics  # noqa: E402
 from cpu_profile_common import (  # noqa: E402
     build_profile_summary,
+    build_repeated_profile_summary,
     render_profile_markdown,
+    render_repeated_profile_markdown,
 )
 
 PROFILE_SEED_TEXT = (
@@ -35,7 +37,10 @@ PROFILE_SEED_TEXT = (
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Profile one deterministic CPU MoE request with detailed backend timings."
+        description=(
+            "Profile repeated deterministic CPU MoE requests with detailed "
+            "backend timings."
+        )
     )
     parser.add_argument("--model", required=True)
     parser.add_argument("--input-tokens", type=int, default=128)
@@ -44,6 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-num-batched-tokens", type=int, default=128)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
         "--output-root",
         type=Path,
@@ -58,6 +64,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("input-tokens and output-tokens must be positive")
     if args.max_num_batched_tokens <= 0:
         raise ValueError("max-num-batched-tokens must be positive")
+    if args.repeats <= 0:
+        raise ValueError("repeats must be positive")
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
 
@@ -81,7 +89,7 @@ def print_plan(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "workload": "p0",
-                "requests": 1,
+                "requests": args.repeats,
                 "input_tokens": args.input_tokens,
                 "output_tokens": args.output_tokens,
                 "tensor_parallel_size": 1,
@@ -100,7 +108,7 @@ def print_plan(args: argparse.Namespace) -> None:
 def make_output_dir(args: argparse.Namespace) -> Path:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = args.output_root / (
-        f"{timestamp}-p0-in{args.input_tokens}-out{args.output_tokens}"
+        f"{timestamp}-p0-in{args.input_tokens}-out{args.output_tokens}-r{args.repeats}"
     )
     output.mkdir(parents=True, exist_ok=False)
     return output
@@ -144,6 +152,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
         "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
         "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
+        "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH",
         "VLLM_ASCEND_MOE_ROUTING_STATS",
     )
     return {
@@ -173,7 +182,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> int:
-    """Load once, execute one deterministic request, and write an HPC report."""
+    """Load once, execute repeated deterministic requests, and write reports."""
     args = parse_args()
     validate_args(args)
     configure_environment()
@@ -226,53 +235,91 @@ def main() -> int:
         seed=args.seed,
     )
 
-    llm.apply_model(reset_cpu_moe_phase_metrics)
-    llm.apply_model(reset_cpu_moe_backend_metrics)
-    started = time.perf_counter()
-    request_output = llm.generate(
-        {"prompt_token_ids": prompt_token_ids},
-        sampling_params=sampling_params,
-        use_tqdm=False,
-    )[0]
-    wall_seconds = time.perf_counter() - started
-    completion = request_output.outputs[0]
-    latency = calculate_latency_metrics(
-        input_tokens=len(request_output.prompt_token_ids or ()),
-        output_tokens=len(completion.token_ids),
-        wall_seconds=wall_seconds,
-        request_metrics=request_output.metrics,
-    )
-    request = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "workload": "p0",
-        "input_tokens": len(request_output.prompt_token_ids or ()),
-        "output_tokens": len(completion.token_ids),
-        "finish_reason": completion.finish_reason,
-        "output_text": completion.text,
-        **latency,
-    }
+    profiles = []
+    summaries = []
+    requests = []
+    for run_index in range(1, args.repeats + 1):
+        print(f"Run {run_index}/{args.repeats}: resetting metrics", flush=True)
+        llm.apply_model(reset_cpu_moe_phase_metrics)
+        llm.apply_model(reset_cpu_moe_backend_metrics)
+        started = time.perf_counter()
+        request_output = llm.generate(
+            {"prompt_token_ids": prompt_token_ids},
+            sampling_params=sampling_params,
+            use_tqdm=False,
+        )[0]
+        wall_seconds = time.perf_counter() - started
+        completion = request_output.outputs[0]
+        latency = calculate_latency_metrics(
+            input_tokens=len(request_output.prompt_token_ids or ()),
+            output_tokens=len(completion.token_ids),
+            wall_seconds=wall_seconds,
+            request_metrics=request_output.metrics,
+        )
+        request = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "workload": "p0",
+            "run_index": run_index,
+            "input_tokens": len(request_output.prompt_token_ids or ()),
+            "output_tokens": len(completion.token_ids),
+            "finish_reason": completion.finish_reason,
+            "output_text": completion.text,
+            **latency,
+        }
 
-    phase_results = llm.apply_model(snapshot_cpu_moe_phase_metrics)
-    backend_results = llm.apply_model(snapshot_cpu_moe_backend_metrics)
-    runtime_results = llm.apply_model(snapshot_cpu_moe_runtime)
-    if len(phase_results) != 1 or len(backend_results) != 1 or len(runtime_results) != 1:
-        raise RuntimeError("CPU profile requires exactly one worker")
-    phase_metrics = phase_results[0]
-    backend_metrics = backend_results[0]
-    runtime = runtime_results[0]
-    summary = build_profile_summary(request, phase_metrics, backend_metrics, runtime)
-    profile = {
-        "schema_version": 1,
-        "request": request,
-        "runtime": runtime,
-        "phase_metrics": phase_metrics,
-        "backend_metrics": backend_metrics,
-        "summary": summary,
-    }
-    write_json(output_dir / "request.json", request)
-    write_json(output_dir / "cpu_profile.json", profile)
+        phase_results = llm.apply_model(snapshot_cpu_moe_phase_metrics)
+        backend_results = llm.apply_model(snapshot_cpu_moe_backend_metrics)
+        runtime_results = llm.apply_model(snapshot_cpu_moe_runtime)
+        if (
+            len(phase_results) != 1
+            or len(backend_results) != 1
+            or len(runtime_results) != 1
+        ):
+            raise RuntimeError("CPU profile requires exactly one worker")
+        phase_metrics = phase_results[0]
+        backend_metrics = backend_results[0]
+        runtime = runtime_results[0]
+        summary = build_profile_summary(
+            request, phase_metrics, backend_metrics, runtime
+        )
+        profile = {
+            "schema_version": 1,
+            "request": request,
+            "runtime": runtime,
+            "phase_metrics": phase_metrics,
+            "backend_metrics": backend_metrics,
+            "summary": summary,
+        }
+        run_dir = output_dir / f"run-{run_index:02d}"
+        run_dir.mkdir()
+        write_json(run_dir / "request.json", request)
+        write_json(run_dir / "cpu_profile.json", profile)
+        (run_dir / "cpu_profile_summary.md").write_text(
+            render_profile_markdown(summary), encoding="utf-8"
+        )
+        requests.append(request)
+        profiles.append(profile)
+        summaries.append(summary)
+        print(
+            f"Run {run_index}/{args.repeats}: "
+            f"wall={request['wall_seconds']:.3f}s, "
+            f"ttft={request.get('ttft_seconds')}, "
+            f"itl={request.get('mean_itl_seconds')}",
+            flush=True,
+        )
+
+    comparison = build_repeated_profile_summary(summaries)
+    write_json(output_dir / "requests.json", requests)
+    write_json(
+        output_dir / "cpu_profile.json",
+        {
+            "schema_version": 2,
+            "comparison": comparison,
+            "runs": profiles,
+        },
+    )
     (output_dir / "cpu_profile_summary.md").write_text(
-        render_profile_markdown(summary), encoding="utf-8"
+        render_repeated_profile_markdown(comparison), encoding="utf-8"
     )
     print(f"Completed: {output_dir / 'cpu_profile_summary.md'}", flush=True)
     return 0

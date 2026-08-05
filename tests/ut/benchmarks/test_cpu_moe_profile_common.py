@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
+import copy
 import importlib.util
 import sys
 from pathlib import Path
@@ -139,3 +140,42 @@ def test_profile_summary_rejects_mismatched_layers():
             backend,
             {},
         )
+
+
+def test_repeated_profile_summary_compares_independent_runs():
+    request = {
+        "input_tokens": 128,
+        "output_tokens": 16,
+        "wall_seconds": 1.0,
+        "ttft_seconds": 0.4,
+        "mean_itl_seconds": 0.04,
+        "decode_tokens_per_second": 25.0,
+    }
+    runtime = {"cpu_affinity": [], "expert_tensors": {}}
+    first = COMMON.build_profile_summary(
+        request, _phase_snapshot(), _backend_snapshot(), runtime
+    )
+    second = copy.deepcopy(first)
+    third = copy.deepcopy(first)
+    second["request"]["wall_seconds"] = 0.8
+    second["request"]["ttft_seconds"] = 0.3
+    third["request"]["wall_seconds"] = 0.5
+    third["request"]["ttft_seconds"] = 0.2
+    third["request"]["decode_tokens_per_second"] = 50.0
+
+    comparison = COMMON.build_repeated_profile_summary([first, second, third])
+    markdown = COMMON.render_repeated_profile_markdown(comparison)
+
+    assert comparison["repeat_count"] == 3
+    assert comparison["runs"][0]["request_wall_ms"] == pytest.approx(1000.0)
+    assert comparison["runs"][2]["request_wall_ms"] == pytest.approx(500.0)
+    change = comparison["first_to_last_change_percent"]
+    assert change["ttft_ms"] == pytest.approx(-50.0)
+    assert change["decode_tokens_per_second"] == pytest.approx(100.0)
+    assert "Run 1" in markdown
+    assert "run-03/cpu_profile_summary.md" in markdown
+
+
+def test_repeated_profile_summary_requires_a_run():
+    with pytest.raises(ValueError, match="at least one run"):
+        COMMON.build_repeated_profile_summary([])

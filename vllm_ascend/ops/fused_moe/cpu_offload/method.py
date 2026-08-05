@@ -32,6 +32,9 @@ from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.factory import create_cpu_moe_backend
+from vllm_ascend.ops.fused_moe.cpu_offload.fp32_weights import (
+    load_fp32_expert_layer,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
 from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import CpuMoEPhaseMetrics
 from vllm_ascend.ops.fused_moe.cpu_offload.weight_utils import (
@@ -211,19 +214,43 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
         if self.placement is None:
             raise RuntimeError("CPU MoE expert placement was not initialized")
         restore_cpu_expert_parameters(layer)
+        weight_dtype = torch.bfloat16
+        if self.config.fp32_weights_path is not None:
+            model_config = layer.vllm_config.model_config
+            source_model_path = getattr(model_config, "model", None)
+            if not isinstance(source_model_path, str) or not source_model_path:
+                raise ValueError(
+                    "Persistent CPU expert FP32 weights require a local source "
+                    "model path in model_config.model"
+                )
+            w13_weight, w2_weight = load_fp32_expert_layer(
+                self.config.fp32_weights_path,
+                int(layer.layer_id),
+                expected_num_experts=self.placement.num_experts,
+                expected_hidden_size=self.moe.hidden_dim,
+                expected_intermediate_size=self.moe.intermediate_size_per_partition,
+                source_model_path=source_model_path,
+            )
+            layer.w13_weight.data = w13_weight
+            layer.w2_weight.data = w2_weight
+            weight_dtype = torch.float32
         validate_cpu_expert_parameters(
             layer=layer,
             num_experts=self.placement.num_experts,
             hidden_size=self.moe.hidden_dim,
             intermediate_size=self.moe.intermediate_size_per_partition,
+            expected_dtype=weight_dtype,
         )
         logger.info_once(
             "CPU MoE offload enabled: backend=%s, resident_npu_experts=%d, "
-            "num_experts=%d, top_k=%d, weight_device=cpu, weight_dtype=bfloat16",
+            "num_experts=%d, top_k=%d, weight_device=cpu, weight_dtype=%s, "
+            "fp32_sidecar=%s",
             self.config.backend,
             len(self.placement.npu_experts),
             self.placement.num_experts,
             self.moe.experts_per_token,
+            weight_dtype,
+            self.config.fp32_weights_path or "disabled",
         )
 
     def apply(

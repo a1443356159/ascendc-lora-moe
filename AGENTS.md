@@ -437,9 +437,11 @@ offload work on the `feature/qwen3-vl-cpu-moe-offload-mvp` branch.
   selected expert IDs and weights; it must not perform routing itself.
 - Keep CPU expert weights in `[E, 2I, H]` and `[E, H, I]` layout and never run
   Ascend NZ format conversion on them.
-- Store CPU expert weights as BF16. FP32 conversion is permitted only for the
-  currently active expert during reference computation; never retain a full
-  FP32 copy of model expert weights.
+- Store CPU expert weights as BF16 by default. An explicitly configured,
+  offline-converted FP32 sidecar may replace all CPU routed-expert weights for
+  reference computation. It must not convert attention, router, vision, dense,
+  or other NPU-side weights, and it must not introduce cache tiers, eviction,
+  or implicit fallback to mismatched artifacts.
 - Preserve an explicit `ExpertPlacement` abstraction and a replaceable CPU
   backend interface even though the MVP places every routed expert on CPU.
 - Do not modify `/root/lyt/vllm-0.22.1` unless source evidence shows that the

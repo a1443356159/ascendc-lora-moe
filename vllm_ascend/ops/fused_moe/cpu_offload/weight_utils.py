@@ -72,6 +72,7 @@ def validate_cpu_expert_parameters(
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
+    expected_dtype: torch.dtype = torch.bfloat16,
 ) -> None:
     expected_shapes = {
         "w13_weight": (num_experts, 2 * intermediate_size, hidden_size),
@@ -83,8 +84,10 @@ def validate_cpu_expert_parameters(
             raise ValueError(f"CPU MoE {name} must be on CPU, got {parameter.device}")
         if tuple(parameter.shape) != expected_shape:
             raise ValueError(f"CPU MoE {name} must have shape {expected_shape}, got {tuple(parameter.shape)}")
-        if parameter.dtype != torch.bfloat16:
-            raise ValueError(f"CPU MoE {name} must use torch.bfloat16, got {parameter.dtype}")
+        if parameter.dtype != expected_dtype:
+            raise ValueError(
+                f"CPU MoE {name} must use {expected_dtype}, got {parameter.dtype}"
+            )
         if not parameter.is_contiguous():
             raise ValueError(f"CPU MoE {name} must use contiguous checkpoint layout")
 

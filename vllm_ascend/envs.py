@@ -162,6 +162,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED": lambda: _parse_boolean_flag(
         "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED", "0"
     ),
+    # Local directory containing persistent FP32 routed-expert sidecar
+    # weights for the CPU MoE backend. Empty means the original BF16
+    # checkpoint path with per-active-expert conversion. Non-sensitive.
+    "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH": lambda: os.getenv(
+        "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", ""
+    ),
 }
 
 # end-env-vars-definition

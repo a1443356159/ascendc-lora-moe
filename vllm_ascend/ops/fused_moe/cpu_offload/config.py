@@ -18,6 +18,7 @@
 """Configuration for the CPU MoE offload MVP."""
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from vllm_ascend import envs
 
@@ -34,6 +35,7 @@ class CpuMoEOffloadConfig:
     log_timings: bool = False
     collect_phase_metrics: bool = False
     profile_detailed: bool = False
+    fp32_weights_path: str | None = None
 
     @classmethod
     def from_env(cls) -> "CpuMoEOffloadConfig":
@@ -48,6 +50,8 @@ class CpuMoEOffloadConfig:
             log_timings=envs.VLLM_ASCEND_CPU_MOE_LOG_TIMINGS,
             collect_phase_metrics=envs.VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS,
             profile_detailed=envs.VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED,
+            fp32_weights_path=envs.VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH.strip()
+            or None,
         )
         config.validate_mvp()
         return config
@@ -62,3 +66,10 @@ class CpuMoEOffloadConfig:
                 "CPU MoE offload MVP requires resident_npu_experts=0, "
                 f"got {self.resident_npu_experts}"
             )
+        if self.fp32_weights_path is not None:
+            path = Path(self.fp32_weights_path).expanduser()
+            if not path.is_dir():
+                raise ValueError(
+                    "CPU MoE FP32 weights path must be an existing sidecar "
+                    f"directory, got {path}"
+                )

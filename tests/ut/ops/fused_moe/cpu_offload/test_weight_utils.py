@@ -67,6 +67,26 @@ def test_validate_cpu_parameters_rejects_non_bf16_weights():
         validate_cpu_expert_parameters(layer, num_experts=2, hidden_size=3, intermediate_size=2)
 
 
+def test_validate_cpu_parameters_accepts_explicit_fp32_dtype():
+    layer = torch.nn.Module()
+    layer.register_parameter(
+        "w13_weight",
+        torch.nn.Parameter(torch.empty(2, 4, 3), requires_grad=False),
+    )
+    layer.register_parameter(
+        "w2_weight",
+        torch.nn.Parameter(torch.empty(2, 3, 2), requires_grad=False),
+    )
+
+    validate_cpu_expert_parameters(
+        layer,
+        num_experts=2,
+        hidden_size=3,
+        intermediate_size=2,
+        expected_dtype=torch.float32,
+    )
+
+
 def test_restore_cpu_parameters_preserves_parameter_identity_and_metadata():
     layer = torch.nn.Module()
     w13_weight = torch.nn.Parameter(

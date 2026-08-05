@@ -14,7 +14,7 @@ The offload mode is restricted to the MVP configuration:
 
 ```text
 one NPU, TP=1, EP=1, PP=1, eager mode
-unquantized BF16 experts
+unquantized BF16 checkpoint with optional persistent FP32 CPU expert sidecar
 all routed experts on the torch_reference CPU backend
 ```
 
@@ -63,6 +63,53 @@ Use a local model path:
 ```bash
 export CPU_MOE_MODEL=/path/to/Qwen3-VL-30B-A3B-Instruct
 ```
+
+## Persistent FP32 CPU expert weights
+
+The NPU side continues to load the original model in BF16. Only the 48 routed
+MoE expert FFN layers can be stored in a separate FP32 CPU sidecar. Attention,
+router, vision encoder, and dense NPU weights are not converted.
+
+Validate the local checkpoint and estimate the output size without writing:
+
+```bash
+python tools/convert_cpu_moe_experts_fp32.py \
+  --model "${CPU_MOE_MODEL}" \
+  --output /path/to/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32 \
+  --dry-run
+```
+
+The current Qwen3-VL-30B-A3B checkpoint produces 48 layer files totaling about
+108 GiB. Run the conversion once:
+
+```bash
+python tools/convert_cpu_moe_experts_fp32.py \
+  --model "${CPU_MOE_MODEL}" \
+  --output /path/to/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32
+```
+
+An interrupted conversion can validate completed layers and continue with:
+
+```bash
+python tools/convert_cpu_moe_experts_fp32.py \
+  --model "${CPU_MOE_MODEL}" \
+  --output /path/to/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32 \
+  --resume
+```
+
+Enable persistent FP32 weights for CPU offload runs:
+
+```bash
+export VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH=\
+/path/to/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32
+```
+
+The original BF16 checkpoint is still the `--model` path. During weight
+post-processing, each CPU expert layer is replaced by its validated FP32
+sidecar tensors. With the variable unset, the original BF16 storage and
+per-active-expert FP32 conversion remain unchanged. A configured sidecar never
+falls back silently when its model fingerprint, dtype, shape, or layer files do
+not match.
 
 If the model is not present yet, download it from ModelScope with the workspace
 helper. It uses a separate Python environment under `/workspace/lyt/.venvs`, so
@@ -273,9 +320,11 @@ written below:
 ## CPU MoE HPC profile
 
 CPU performance profiling is intentionally separate from routed-expert task
-analysis. `run_cpu_profile.py` executes exactly one deterministic token
-workload, disables routing histograms, and enables detailed operation timing
-inside the `torch_reference` backend.
+analysis. `run_cpu_profile.py` loads one engine and executes the same
+deterministic token workload three times by default. It disables routing
+histograms and enables detailed operation timing inside the `torch_reference`
+backend. Prefix caching is disabled, and the phase/backend counters are reset
+before every request, so each run is measured independently.
 
 Inspect the plan without loading the model:
 
@@ -293,22 +342,38 @@ export ASCEND_RT_VISIBLE_DEVICES=0
 python benchmarks/cpu_moe_offload/run_cpu_profile.py \
   --model "${CPU_MOE_MODEL}" \
   --input-tokens 128 \
-  --output-tokens 16
+  --output-tokens 16 \
+  --repeats 3
 ```
+
+`--repeats` defaults to `3`. Run 1 includes the first measured access to the
+loaded CPU expert weights; Runs 2 and 3 show whether page cache, NUMA
+first-touch, or another warm-state effect changes performance. This is one
+model load followed by three requests, not three model startups.
 
 The profiler writes:
 
 ```text
 /workspace/lyt/results/cpu-moe-profile/<run>/
 ├── environment.json
-├── request.json
+├── requests.json
 ├── cpu_profile.json
-└── cpu_profile_summary.md
+├── cpu_profile_summary.md
+├── run-01/
+│   ├── request.json
+│   ├── cpu_profile.json
+│   └── cpu_profile_summary.md
+├── run-02/
+│   └── ...
+└── run-03/
+    └── ...
 ```
 
-The summary reports request accounting, prefill/decode D2H/CPU/H2D phases,
-per-layer distributions, slowest layers, and the following reference-backend
-operations:
+The top-level summary compares request latency, TTFT, ITL, decode throughput,
+prefill/decode backend time, weight-cast time, and GEMM time across the three
+runs. Each per-run summary reports request accounting, prefill/decode
+D2H/CPU/H2D phases, per-layer distributions, slowest layers, and the following
+reference-backend operations:
 
 ```text
 validation, output_init, expert_discovery, dispatch_gather,

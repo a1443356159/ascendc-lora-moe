@@ -29,7 +29,7 @@ from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
 
 
 class TorchReferenceCpuMoEBackend:
-    """Run active experts in FP32 while retaining weights in their input dtype."""
+    """Run experts in FP32 with BF16-on-demand or persistent FP32 weights."""
 
     def __init__(
         self, detailed_metrics: CpuMoEBackendMetrics | None = None
@@ -76,10 +76,14 @@ class TorchReferenceCpuMoEBackend:
             token_indices, slot_indices = torch.where(topk_ids == expert_id)
 
             expert_input = hidden_states[token_indices].float()
-            gate_up = F.linear(expert_input, w13_weight[expert_id].float())
+            gate_up = F.linear(
+                expert_input, self._select_fp32_expert(w13_weight, expert_id)
+            )
             gate, up = gate_up.chunk(2, dim=-1)
             intermediate = F.silu(gate) * up
-            expert_output = F.linear(intermediate, w2_weight[expert_id].float())
+            expert_output = F.linear(
+                intermediate, self._select_fp32_expert(w2_weight, expert_id)
+            )
 
             routing_weights = topk_weights[token_indices, slot_indices].float().unsqueeze(-1)
             output.index_add_(0, token_indices, expert_output * routing_weights)
@@ -117,7 +121,7 @@ class TorchReferenceCpuMoEBackend:
             timings_ns["dispatch_gather"] += time.perf_counter_ns() - started
 
             started = time.perf_counter_ns()
-            w13_expert = w13_weight[expert_id].float()
+            w13_expert = self._select_fp32_expert(w13_weight, expert_id)
             timings_ns["w13_weight_cast"] += time.perf_counter_ns() - started
 
             started = time.perf_counter_ns()
@@ -130,7 +134,7 @@ class TorchReferenceCpuMoEBackend:
             timings_ns["activation"] += time.perf_counter_ns() - started
 
             started = time.perf_counter_ns()
-            w2_expert = w2_weight[expert_id].float()
+            w2_expert = self._select_fp32_expert(w2_weight, expert_id)
             timings_ns["w2_weight_cast"] += time.perf_counter_ns() - started
 
             started = time.perf_counter_ns()
@@ -157,6 +161,13 @@ class TorchReferenceCpuMoEBackend:
             timings_ms={name: value / 1_000_000 for name, value in timings_ns.items()},
         )
         return result
+
+    @staticmethod
+    def _select_fp32_expert(weight: torch.Tensor, expert_id: int) -> torch.Tensor:
+        expert_weight = weight[expert_id]
+        if expert_weight.dtype == torch.float32:
+            return expert_weight
+        return expert_weight.float()
 
     @staticmethod
     def _validate_inputs(

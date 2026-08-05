@@ -223,7 +223,7 @@ Decode W13/W2 GEMM：69.30%
 
 ## `feature/cpu-moe-offline-fp32-weights`
 
-### `THIS COMMIT` — `docs(moe): move development log into repository`
+### `9a5ac480` — `docs(moe): move development log into repository`
 
 目标：让 CPU MoE 项目开发日志与源码提交保持原子同步。
 
@@ -244,10 +244,74 @@ git diff --check
 
 未执行：Python 单元测试、模型加载、离线权重转换和 NPU 测试；本提交只修改文档与开发规则。
 
+### `THIS COMMIT` — `feat(moe): add persistent FP32 CPU expert weights`
+
+目标：将 CPU routed experts 离线转换并持久化为 FP32，运行时直接读取 FP32
+expert 权重，消除每个 token 的 BF16→FP32 完整权重转换；NPU 侧模型继续使用
+原始 BF16 checkpoint。
+
+主要变化：
+
+- 新增 `tools/convert_cpu_moe_experts_fp32.py`，只识别并转换 Qwen3-VL 的 48 层
+  `gate_up_proj/down_proj`，不转换 attention、router、vision encoder、embedding
+  或其他 dense/NPU 权重；
+- sidecar 使用 48 个逐层 safetensors 文件和一个原子写入的 `manifest.json`，
+  直接持久化 CPU backend 所需的 `[E,2I,H]`、`[E,H,I]` FP32 布局；
+- 转换器支持 `--dry-run` 和经过 layer metadata、shape、dtype、source fingerprint
+  校验的 `--resume`，默认拒绝覆盖非空输出；
+- 新增 `VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH`。未配置时保持 BF16 active-expert
+  临时转换；配置后在 `process_weights_after_loading` 按层用 sidecar FP32 tensor
+  替换 CPU expert Parameter；
+- FP32 backend 直接返回 expert weight view，不执行 `.float()`；BF16 legacy 路径
+  继续只转换当前 active expert；
+- 标准模型加载仍先加载原始 BF16 CPU experts，再按层替换为 FP32。这是为了避免
+  第一阶段修改 vLLM checkpoint loader，当前不优化启动 I/O；
+- CPU profile 和 correctness runner 增加 sidecar 路径环境记录；
+- CPU profile 默认在同一 engine 内连续执行 3 个完全相同的 128/16 请求；每轮请求
+  前分别清零 phase/backend 计数器，逐轮输出完整明细，并在顶层 summary 对比冷态与
+  稳态的 TTFT、ITL、吞吐、cast 和 GEMM 时间；
+- 更新 README 和 `AGENTS.md`，明确允许显式 sidecar 的完整 CPU expert FP32 常驻，
+  但禁止扩展为缓存层、淘汰或隐式 fallback。
+
+CPU-only 验证：
+
+```text
+73 passed, 14 warnings in 0.33s
+python -m compileall：通过
+git diff --check：通过
+真实 Qwen3-VL checkpoint --dry-run：48 layers，预计 108.00 GiB
+离线 CLI dry-run 未激活 vLLM/NPU plugin
+CPU profile --print-plan：默认 requests=3
+```
+
+Ruff 未执行：当前环境没有 `ruff` 可执行文件。14 个 warning 均为环境中既有的
+`torch.jit.script_method` deprecation warning。
+
+未执行：约 108 GiB 的完整 FP32 转换、真实 sidecar 模型加载、NPU correctness、
+CPU profile 对照。以上大文件写入和 NPU 测试等待用户明确执行。
+
+提交前已由用户完成后续真实验证：
+
+- 完整 sidecar 已生成到
+  `/workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32`，包含
+  48 个逐层文件和 manifest；
+- 使用 sidecar 成功加载真实模型并在同一 engine 内完成三次固定 128/16 profile；
+- 三轮 request wall 为 106.227/106.634/105.317 s，TTFT 为
+  58.149/59.089/57.139 s，ITL 为 3.205/3.170/3.212 s；
+- Prefill cast 为 159.501/170.016/160.259 ms，Decode cast 为
+  14.513/14.048/14.758 ms/token，确认在线完整权重转换已消除；
+- 稳态差异小于 2%，W13/W2 GEMM 约占 backend 的 95%，下一瓶颈已稳定转移到
+  CPU GEMM/GEMV；
+- 结果位于
+  `/workspace/lyt/results/cpu-moe-profile/20260805T045523Z-p0-in128-out16-r3`。
+
+未单独执行新的 NPU correctness 对照；上述真实 profile 完成了模型加载和推理，
+但不替代后续 optimized backend 的显式数值对照。
+
 ## 下一阶段
 
-1. 实现只转换 48 层 routed experts 的离线 FP32 sidecar 工具。
-2. 保持 NPU attention、router、vision encoder 和 dense 权重为原始 BF16。
-3. 增加显式 sidecar 路径并在 CPU expert `process_weights_after_loading` 阶段按层替换为 FP32。
-4. 用 synthetic safetensors 完成 CPU-only 单元测试，不自动执行约 108 GiB 的真实模型转换。
-5. 由用户决定何时执行真实转换、模型加载和 NPU/CPU profile 对照。
+1. 从当前 FP32 sidecar 基线建立 packed NEON backend 分支。
+2. 将独立 benchmark 中验证过的 GEMV、动态 M GEMM 和 weight packing 接入
+   vLLM Ascend C++ extension。
+3. 实现一次 C++ 调用内的 expert dispatch、专家间并行、SwiGLU 和无竞争归并。
+4. 使用真实 sidecar 做 optimized/reference correctness 和重复 profile 对照。

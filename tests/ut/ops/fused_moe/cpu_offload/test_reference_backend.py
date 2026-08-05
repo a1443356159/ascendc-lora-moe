@@ -114,6 +114,20 @@ def test_reference_backend_gate_up_order():
     torch.testing.assert_close(actual, expected)
 
 
+def test_reference_backend_reuses_persistent_fp32_expert_view():
+    backend = TorchReferenceCpuMoEBackend()
+    fp32_weight = torch.randn(3, 4, 5, dtype=torch.float32)
+    bf16_weight = fp32_weight.to(torch.bfloat16)
+
+    selected_fp32 = backend._select_fp32_expert(fp32_weight, 1)
+    selected_bf16 = backend._select_fp32_expert(bf16_weight, 1)
+
+    assert selected_fp32.dtype == torch.float32
+    assert selected_fp32.data_ptr() == fp32_weight[1].data_ptr()
+    assert selected_bf16.dtype == torch.float32
+    assert selected_bf16.data_ptr() != bf16_weight[1].data_ptr()
+
+
 def test_reference_backend_detailed_profile_covers_all_operations():
     metrics = CpuMoEBackendMetrics(enabled=True)
     metrics.bind_layer(
