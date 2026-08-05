@@ -127,7 +127,7 @@ def test_profile_summary_accounts_for_request_and_backend_operations():
     assert decode["calls_per_layer"] == 15
     assert decode["outer_phases"]["cpu"]["percent_of_moe"] == pytest.approx(90.0)
     assert decode["backend_ms_per_step"] == pytest.approx(12.0)
-    assert "torch_reference breakdown" in COMMON.render_profile_markdown(summary)
+    assert "backend breakdown" in COMMON.render_profile_markdown(summary)
 
 
 def test_profile_summary_rejects_mismatched_layers():

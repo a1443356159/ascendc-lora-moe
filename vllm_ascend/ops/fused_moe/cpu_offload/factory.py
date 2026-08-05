@@ -22,12 +22,21 @@ from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     CpuMoEBackendMetrics,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import TorchReferenceCpuMoEBackend
+from vllm_ascend.ops.fused_moe.cpu_offload.packed_backend import (
+    PackedNeonCpuMoEBackend,
+)
 
 
 def create_cpu_moe_backend(
-    name: str, detailed_metrics: CpuMoEBackendMetrics | None = None
+    name: str,
+    detailed_metrics: CpuMoEBackendMetrics | None = None,
+    threads: int = 0,
 ) -> CpuMoEBackend:
     """Create a CPU backend without maintaining mutable global state."""
     if name == "torch_reference":
         return TorchReferenceCpuMoEBackend(detailed_metrics=detailed_metrics)
+    if name == "packed_neon":
+        return PackedNeonCpuMoEBackend(
+            threads=threads, detailed_metrics=detailed_metrics
+        )
     raise ValueError(f"CPU MoE backend {name!r} is not registered")

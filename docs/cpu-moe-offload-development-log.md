@@ -27,7 +27,8 @@
 | `origin/baseline-v0.22.1rc1` | `5f6faa0c` | vLLM-Ascend 0.22.1rc1 / CANN 9.0.0 基线 | 历史基线 |
 | `feature/qwen3-vl-cpu-moe-offload-mvp` | `5f6faa0c` | Qwen3-VL routed experts CPU offload MVP | MVP 已完成 |
 | `feature/moe-routing-observability` | `6419aef8` | NPU expert 热力图和 CPU phase metrics | observability 已提交 |
-| `feature/cpu-moe-offline-fp32-weights` | `3bde9578` | 离线 FP32 CPU expert 权重及持久化加载 | 当前开发分支 |
+| `feature/cpu-moe-offline-fp32-weights` | `3bde9578` | 离线 FP32 CPU expert 权重及持久化加载 | 已提交并实测 |
+| `feature/cpu-moe-packed-neon-backend` | `ed628dc3` | packed NEON kernel 和 expert-parallel CPU backend | 当前开发分支 |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -312,7 +313,7 @@ CPU profile 对照。以上大文件写入和 NPU 测试等待用户明确执行
 
 ## `feature/cpu-moe-packed-neon-backend`
 
-### `THIS COMMIT` — `perf(moe): add standalone packed CPU kernels`
+### `3071478e` — `perf(moe): add standalone packed CPU kernels`
 
 目标：将独立 benchmark 中验证过的 Kunpeng 920 GEMV/GEMM 内核引入仓库，同时避免
 因 CPU-only 修改触发完整的 vLLM Ascend/CANN 算子构建。
@@ -345,9 +346,60 @@ git diff --check：通过
 未执行 NPU 测试、完整模型加载或性能 profile；本提交只建立 CPU kernel 和独立
 二进制边界。
 
+### `THIS COMMIT` — `perf(moe): add expert-parallel packed backend`
+
+目标：将 packed GEMV/GEMM 正式接入 Qwen3-VL CPU offload，在单次 C++ operator
+调用中完成整个 routed MoE，并使用专家间并行取代 reference backend 的串行专家
+循环。
+
+主要变化：
+
+- 新增显式 `packed_neon` backend；默认仍为 `torch_reference`，只有用户选择优化
+  backend 时才加载独立 CPU extension；
+- `packed_neon` 强制要求已有 FP32 sidecar，不允许从 BF16 权重在线转换或静默回退；
+- 每层 sidecar 加载完成后一次性将 W13/W2 从 `[E,N,K]` 打包为
+  `[E,N/4,K,4]`，运行时只读取 packed FP32 常驻权重；
+- 新增 fused C++ MoE operator：先把 routed slots 按 expert 稳定分桶，再用一个
+  OpenMP team 动态调度 active expert；每个 expert task 串行执行自身的
+  W13→SwiGLU→W2，避免嵌套 OpenMP，最后按 token 无竞争归并；
+- M=1 expert task 直接走专用 GEMV；M>1 根据每个 expert 实际 token 数走动态 M
+  GEMM，因此 decode 自然形成 expert parallel，prefill 也按实际路由负载调度；
+- 新增 `VLLM_ASCEND_CPU_MOE_THREADS`，范围 0..256，0 使用进程 affinity CPU 数；
+  当前 node6 profile 建议显式设置 20；
+- fused operator 支持 BF16/FP32 activation、FP32 权重和 FP32 累加，输出恢复输入
+  dtype；routing IDs/weights、权重 layout 和 shape 均 fail closed 校验；
+- detailed profile 继续复用既有 13 项 schema。W13/activation/W2 按各 expert task
+  累积工作量对并行 expert wall time做比例归因，使报告仍可加和到 backend wall；
+- `run_cpu_profile.py` 新增 `--cpu-backend`、`--cpu-threads`，报告标题改为通用
+  backend breakdown；README 增加独立构建和 optimized profile 命令。
+
+验证：
+
+```text
+独立扩展三源文件强制重编译：通过；未编译 vllm_ascend_C/AscendC kernels
+pytest CPU MoE + profile common + envs：82 passed，14 个既有 warning
+python -m compileall：通过
+packed profile --print-plan：backend=packed_neon，threads=20
+git diff --check：通过
+```
+
+额外 CPU-only 数值验证：
+
+```text
+小 shape：FP32/BF16，tokens=1/2/7/19，对 reference oracle 通过
+Qwen shape：H=2048，I=768，E=4，top-k=4，tokens=1/16
+BF16 max abs diff：0.5 / 0.03125（大幅值输出的一档 BF16 舍入差异）
+BF16 mean abs diff：2.44e-4 / 1.43e-6
+该缩小 expert 数验证覆盖真实 W13/W2 shape，但不等价于完整 128-expert profile
+```
+
+未执行：完整 48 层/128 experts sidecar 打包、真实模型 optimized/reference 输出
+对照、真实 NPU 请求和三轮性能 profile。独立扩展 `.so` 为本机 build artifact，不
+纳入 Git；容器重建后需按 README 重编译。
+
 ## 下一阶段
 
-1. 新增显式 `packed_neon` backend，并要求使用 FP32 sidecar。
-2. 加载每层 sidecar 后一次性打包 W13/W2，运行时不再转换或重排权重。
-3. 实现一次 C++ 调用内的 expert dispatch、专家间并行、SwiGLU 和无竞争归并。
-4. 使用真实 sidecar 做 optimized/reference correctness 和重复 profile 对照。
+1. 使用真实 sidecar 启动 `packed_neon`，记录 48 层启动打包时间和内存峰值。
+2. 先做短输出 optimized/reference correctness，再运行三次 128/16 CPU profile。
+3. 对比 decode GEMV、prefill GEMM、dispatch/reduction 和外层 D2H/H2D 的新占比。
+4. 根据 profile 决定下一步优先做 NUMA first-touch、并行任务粒度还是 buffer 复用。

@@ -162,7 +162,9 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
         self.tid2eid = tid2eid
         self.backend_metrics = CpuMoEBackendMetrics(config.profile_detailed)
         self.backend = create_cpu_moe_backend(
-            config.backend, detailed_metrics=self.backend_metrics
+            config.backend,
+            detailed_metrics=self.backend_metrics,
+            threads=config.threads,
         )
         self.placement: ExpertPlacement | None = None
         self.routing_stats = RoutedExpertStats(
@@ -241,16 +243,20 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
             intermediate_size=self.moe.intermediate_size_per_partition,
             expected_dtype=weight_dtype,
         )
+        layer.w13_weight.data, layer.w2_weight.data = self.backend.prepare_weights(
+            layer.w13_weight.data, layer.w2_weight.data
+        )
         logger.info_once(
             "CPU MoE offload enabled: backend=%s, resident_npu_experts=%d, "
             "num_experts=%d, top_k=%d, weight_device=cpu, weight_dtype=%s, "
-            "fp32_sidecar=%s",
+            "fp32_sidecar=%s, cpu_threads=%d",
             self.config.backend,
             len(self.placement.npu_experts),
             self.placement.num_experts,
             self.moe.experts_per_token,
             weight_dtype,
             self.config.fp32_weights_path or "disabled",
+            getattr(self.backend, "threads", self.config.threads),
         )
 
     def apply(

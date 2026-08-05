@@ -36,6 +36,13 @@ class TorchReferenceCpuMoEBackend:
     ) -> None:
         self.detailed_metrics = detailed_metrics or CpuMoEBackendMetrics(False)
 
+    @staticmethod
+    def prepare_weights(
+        w13_weight: torch.Tensor, w2_weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Keep the checkpoint/sidecar row-major layout unchanged."""
+        return w13_weight, w2_weight
+
     def forward(
         self,
         hidden_states: torch.Tensor,

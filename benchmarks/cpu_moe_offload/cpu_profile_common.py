@@ -389,7 +389,7 @@ def _render_bucket(label: str, bucket: dict[str, Any]) -> list[str]:
     lines.extend(
         (
             "",
-            f"### {title} torch_reference breakdown",
+            f"### {title} backend breakdown",
             "",
             f"Detailed backend total: {_format_ms(bucket['backend_total_ms'])}; "
             f"outer-call gap: {_format_ms(bucket['backend_outer_gap_ms'])}.",

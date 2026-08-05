@@ -32,5 +32,14 @@ def ensure_cpu_moe_extension_loaded() -> None:
             "`python tools/build_cpu_moe_extension.py build_ext --inplace` "
             "from the vllm-ascend repository."
         ) from error
-    if not hasattr(torch.ops._C_ascend, "cpu_moe_packed_gemm"):
-        raise RuntimeError("The CPU MoE extension loaded without registering its operators")
+    required_ops = (
+        "cpu_moe_pack_weight",
+        "cpu_moe_packed_gemm",
+        "cpu_moe_packed_forward",
+    )
+    missing_ops = [name for name in required_ops if not hasattr(torch.ops._C_ascend, name)]
+    if missing_ops:
+        raise RuntimeError(
+            "The CPU MoE extension did not register operators: "
+            + ", ".join(missing_ops)
+        )

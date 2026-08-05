@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 
-"""Repeated-request HPC profiler for the CPU MoE torch reference backend."""
+"""Repeated-request HPC profiler for CPU MoE backends."""
 
 from __future__ import annotations
 
@@ -51,6 +51,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
+        "--cpu-backend",
+        choices=("torch_reference", "packed_neon"),
+        default="torch_reference",
+    )
+    parser.add_argument("--cpu-threads", type=int, default=20)
+    parser.add_argument(
         "--output-root",
         type=Path,
         default=Path("/workspace/lyt/results/cpu-moe-profile"),
@@ -66,17 +72,20 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("max-num-batched-tokens must be positive")
     if args.repeats <= 0:
         raise ValueError("repeats must be positive")
+    if args.cpu_threads < 0 or args.cpu_threads > 256:
+        raise ValueError("cpu-threads must be in [0,256]")
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
 
 
-def configure_environment() -> None:
+def configure_environment(args: argparse.Namespace) -> None:
     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     os.environ.setdefault("VLLM_VERSION", "0.22.1")
     os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     os.environ["VLLM_BATCH_INVARIANT"] = "0"
     os.environ["VLLM_ASCEND_CPU_MOE_OFFLOAD"] = "1"
-    os.environ["VLLM_ASCEND_CPU_MOE_BACKEND"] = "torch_reference"
+    os.environ["VLLM_ASCEND_CPU_MOE_BACKEND"] = args.cpu_backend
+    os.environ["VLLM_ASCEND_CPU_MOE_THREADS"] = str(args.cpu_threads)
     os.environ["VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS"] = "0"
     os.environ["VLLM_ASCEND_CPU_MOE_LOG_TIMINGS"] = "0"
     os.environ["VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS"] = "1"
@@ -94,7 +103,8 @@ def print_plan(args: argparse.Namespace) -> None:
                 "output_tokens": args.output_tokens,
                 "tensor_parallel_size": 1,
                 "expert_parallel": False,
-                "cpu_backend": "torch_reference",
+                "cpu_backend": args.cpu_backend,
+                "cpu_threads": args.cpu_threads,
                 "resident_npu_experts": 0,
                 "routing_histogram": False,
                 "detailed_backend_timing": True,
@@ -148,6 +158,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_BATCH_INVARIANT",
         "VLLM_ASCEND_CPU_MOE_OFFLOAD",
         "VLLM_ASCEND_CPU_MOE_BACKEND",
+        "VLLM_ASCEND_CPU_MOE_THREADS",
         "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
         "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
@@ -185,7 +196,7 @@ def main() -> int:
     """Load once, execute repeated deterministic requests, and write reports."""
     args = parse_args()
     validate_args(args)
-    configure_environment()
+    configure_environment(args)
     if args.print_plan:
         print_plan(args)
         return 0

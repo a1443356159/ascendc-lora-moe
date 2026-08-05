@@ -33,6 +33,9 @@ from vllm_ascend.ops.fused_moe.cpu_offload.method import (
     AscendCpuOffloadFusedMoEMethod,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
+from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import (
+    TorchReferenceCpuMoEBackend,
+)
 
 NUM_LAYERS = 2
 NUM_EXPERTS = 3
@@ -181,6 +184,7 @@ def test_process_weights_replaces_only_cpu_experts_with_fp32(tmp_path):
         enabled=True,
         fp32_weights_path=str(output),
     )
+    method.backend = TorchReferenceCpuMoEBackend()
     method.placement = ExpertPlacement.from_resident_count(NUM_EXPERTS, 0)
     method.moe = SimpleNamespace(
         hidden_dim=HIDDEN_SIZE,

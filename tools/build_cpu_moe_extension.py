@@ -30,6 +30,7 @@ setup(
             name="vllm_ascend._cpu_moe_ext",
             sources=[
                 str(CPU_MOE_CSRC / "packed_gemm.cpp"),
+                str(CPU_MOE_CSRC / "fused_moe.cpp"),
                 str(CPU_MOE_CSRC / "torch_binding.cpp"),
             ],
             include_dirs=[str(CPU_MOE_CSRC)],

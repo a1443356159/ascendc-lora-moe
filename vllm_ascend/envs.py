@@ -120,9 +120,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Whether to offload routed MoE experts to CPU. The MVP is disabled by
     # default, accepts 0 or 1, and is not sensitive.
     "VLLM_ASCEND_CPU_MOE_OFFLOAD": lambda: _parse_boolean_flag("VLLM_ASCEND_CPU_MOE_OFFLOAD", "0"),
-    # CPU MoE backend name. The MVP supports only "torch_reference". The
-    # default is "torch_reference", and the value is not sensitive.
+    # CPU MoE backend name. Valid values: torch_reference/packed_neon. The
+    # default is torch_reference, and the value is not sensitive.
     "VLLM_ASCEND_CPU_MOE_BACKEND": lambda: os.getenv("VLLM_ASCEND_CPU_MOE_BACKEND", "torch_reference"),
+    # OpenMP threads used by packed_neon expert parallelism. Valid range:
+    # 0..256; 0 resolves to the process CPU affinity count. Default: 0.
+    # Non-sensitive and consulted only during CPU MoE backend construction.
+    "VLLM_ASCEND_CPU_MOE_THREADS": lambda: int(os.getenv("VLLM_ASCEND_CPU_MOE_THREADS", "0")),
     # Number of routed experts kept resident on NPU. The MVP supports only 0.
     # The default is 0, and the value is not sensitive.
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS": lambda: int(

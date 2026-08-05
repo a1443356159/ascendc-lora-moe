@@ -22,11 +22,13 @@ from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.factory import create_cpu_moe_backend
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
 from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import TorchReferenceCpuMoEBackend
+from vllm_ascend.ops.fused_moe.cpu_offload.packed_backend import PackedNeonCpuMoEBackend
 
 __all__ = [
     "CpuMoEBackend",
     "CpuMoEOffloadConfig",
     "ExpertPlacement",
     "TorchReferenceCpuMoEBackend",
+    "PackedNeonCpuMoEBackend",
     "create_cpu_moe_backend",
 ]

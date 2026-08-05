@@ -322,7 +322,7 @@ written below:
 CPU performance profiling is intentionally separate from routed-expert task
 analysis. `run_cpu_profile.py` loads one engine and executes the same
 deterministic token workload three times by default. It disables routing
-histograms and enables detailed operation timing inside the `torch_reference`
+histograms and enables detailed operation timing inside the selected CPU
 backend. Prefix caching is disabled, and the phase/backend counters are reset
 before every request, so each run is measured independently.
 
@@ -333,6 +333,30 @@ python benchmarks/cpu_moe_offload/run_cpu_profile.py \
   --model "${CPU_MOE_MODEL}" \
   --print-plan
 ```
+
+Build and select the optimized packed backend (this does not rebuild the main
+vLLM Ascend extension):
+
+```bash
+python tools/build_cpu_moe_extension.py build_ext --inplace
+
+export VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH=\
+/workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32
+
+python benchmarks/cpu_moe_offload/run_cpu_profile.py \
+  --model "${CPU_MOE_MODEL}" \
+  --cpu-backend packed_neon \
+  --cpu-threads 20 \
+  --input-tokens 128 \
+  --output-tokens 16 \
+  --repeats 3
+```
+
+`packed_neon` requires the FP32 sidecar and fails closed when it is missing.
+The sidecar remains row-major on disk. Each layer is packed once during model
+loading into `[E,N/4,K,4]`; inference then executes route bucketing, dynamic
+expert-parallel W13/SwiGLU/W2 tasks, and weighted reduction in one C++ call.
+The default backend remains `torch_reference`.
 
 Run the default P0 workload (`128` input tokens, `16` forced output tokens):
 
@@ -373,7 +397,7 @@ The top-level summary compares request latency, TTFT, ITL, decode throughput,
 prefill/decode backend time, weight-cast time, and GEMM time across the three
 runs. Each per-run summary reports request accounting, prefill/decode
 D2H/CPU/H2D phases, per-layer distributions, slowest layers, and the following
-reference-backend operations:
+backend operations:
 
 ```text
 validation, output_init, expert_discovery, dispatch_gather,
@@ -385,3 +409,8 @@ Detailed backend timing is controlled by
 `VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED=1`. The runner enables it automatically;
 normal CPU-offload execution leaves it disabled and follows the uninstrumented
 backend path.
+
+For `packed_neon`, W13/activation/W2 timings partition the parallel expert
+wall time in proportion to accumulated per-expert task time. They therefore
+remain additive percentages of backend wall time rather than summed worker
+CPU time.

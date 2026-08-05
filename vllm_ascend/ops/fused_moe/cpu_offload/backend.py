@@ -25,6 +25,12 @@ import torch
 class CpuMoEBackend(Protocol):
     """Compute selected routed experts without performing routing."""
 
+    def prepare_weights(
+        self, w13_weight: torch.Tensor, w2_weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return weights in the backend's persistent runtime layout."""
+        ...
+
     def forward(
         self,
         hidden_states: torch.Tensor,

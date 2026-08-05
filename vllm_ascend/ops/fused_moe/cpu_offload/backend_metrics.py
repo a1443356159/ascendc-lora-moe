@@ -194,6 +194,7 @@ def snapshot_cpu_moe_runtime(model: torch.nn.Module) -> dict[str, Any]:
                 "weight_dtype": str(w13_weight.dtype),
                 "weight_device": w13_weight.device.type,
                 "backend": type(getattr(method, "backend", None)).__name__,
+                "backend_threads": getattr(getattr(method, "backend", None), "threads", None),
                 "num_experts": int(w13_weight.shape[0]),
                 "expert_id_range": [0, int(w13_weight.shape[0]) - 1],
                 "hidden_size": int(w13_weight.shape[2]),

@@ -28,6 +28,7 @@ from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
 CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_OFFLOAD",
     "VLLM_ASCEND_CPU_MOE_BACKEND",
+    "VLLM_ASCEND_CPU_MOE_THREADS",
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
     "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
@@ -138,6 +139,38 @@ def test_enabled_config_reads_existing_fp32_sidecar_path(
     monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(tmp_path))
 
     assert CpuMoEOffloadConfig.from_env().fp32_weights_path == str(tmp_path)
+
+
+def test_enabled_config_accepts_packed_backend_with_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_neon")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(tmp_path))
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_THREADS", "20")
+
+    config = CpuMoEOffloadConfig.from_env()
+
+    assert config.backend == "packed_neon"
+    assert config.threads == 20
+
+
+def test_packed_backend_requires_fp32_sidecar(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_neon")
+
+    with pytest.raises(ValueError, match="requires VLLM_ASCEND_CPU_MOE_FP32"):
+        CpuMoEOffloadConfig.from_env()
+
+
+@pytest.mark.parametrize("threads", [-1, 257])
+def test_config_rejects_invalid_cpu_thread_count(threads: int):
+    config = CpuMoEOffloadConfig(enabled=True, threads=threads)
+
+    with pytest.raises(ValueError, match="threads must be in"):
+        config.validate_mvp()
 
 
 def test_enabled_config_rejects_missing_fp32_sidecar_path(
