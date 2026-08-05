@@ -449,6 +449,12 @@ offload work on the `feature/qwen3-vl-cpu-moe-offload-mvp` branch.
   initialize CANN, or run NPU tests without explicit user authorization.
   CPU-only unit tests and static checks directly related to the change are
   allowed.
+- Every Git commit for this CPU MoE project must update
+  `docs/cpu-moe-offload-development-log.md` in the same commit. Record the
+  branch, Conventional Commit title, scope, behavior changes, tests actually
+  run, tests not run, known limitations, and next step. Use `THIS COMMIT` for
+  the entry included in the commit itself because a commit cannot embed its
+  own stable SHA.
 - Do not commit or push unless the user explicitly authorizes it. Keep logical
   changes commit-ready and provide a Conventional Commit message with sign-off
   for each proposed commit.
