@@ -15,11 +15,19 @@
 # limitations under the License.
 #
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from vllm_ascend.ops.fused_moe.cpu_offload import TorchReferenceCpuMoEBackend
+from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
+    BACKEND_TIMING_NAMES,
+    CpuMoEBackendMetrics,
+    reset_cpu_moe_backend_metrics,
+    snapshot_cpu_moe_backend_metrics,
+)
 
 
 def _naive_token_slot_oracle(
@@ -104,6 +112,50 @@ def test_reference_backend_gate_up_order():
     expected = (F.silu(torch.tensor(6.0)) * 10.0 * 7.0 * 0.25).reshape(1, 1)
 
     torch.testing.assert_close(actual, expected)
+
+
+def test_reference_backend_detailed_profile_covers_all_operations():
+    metrics = CpuMoEBackendMetrics(enabled=True)
+    metrics.bind_layer(
+        type("Layer", (), {"layer_name": "model.layers.2.mlp", "layer_id": 2})()
+    )
+    backend = TorchReferenceCpuMoEBackend(detailed_metrics=metrics)
+    hidden_states = torch.ones(2, 3, dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)
+    topk_weights = torch.full((2, 2), 0.5)
+    w13_weight = torch.ones(2, 4, 3, dtype=torch.bfloat16)
+    w2_weight = torch.ones(2, 3, 2, dtype=torch.bfloat16)
+
+    output = backend.forward(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        w13_weight,
+        w2_weight,
+    )
+
+    assert output.shape == hidden_states.shape
+    snapshot = metrics.snapshot()
+    bucket = snapshot["buckets"]["multi_token_forward"]
+    assert bucket["calls"] == 1
+    assert bucket["tokens"] == 2
+    assert bucket["routed_slots"] == 4
+    assert bucket["active_experts_mean"] == 2
+    assert set(bucket["timing"]) == set(BACKEND_TIMING_NAMES)
+    assert bucket["timing"]["backend_total"]["total_ms"] > 0
+    assert all(
+        bucket["timing"][name]["total_ms"] >= 0
+        for name in BACKEND_TIMING_NAMES
+    )
+
+    model = torch.nn.Module()
+    moe = torch.nn.Module()
+    moe.quant_method = SimpleNamespace(backend_metrics=metrics)
+    model.add_module("moe", moe)
+    worker_snapshot = snapshot_cpu_moe_backend_metrics(model)
+    assert worker_snapshot["layers"][0]["layer_index"] == 2
+    reset_cpu_moe_backend_metrics(model)
+    assert metrics.snapshot()["buckets"]["multi_token_forward"]["calls"] == 0
 
 
 @pytest.mark.parametrize(

@@ -32,6 +32,8 @@ class CpuMoEOffloadConfig:
     backend: str = TORCH_REFERENCE_BACKEND
     resident_npu_experts: int = 0
     log_timings: bool = False
+    collect_phase_metrics: bool = False
+    profile_detailed: bool = False
 
     @classmethod
     def from_env(cls) -> "CpuMoEOffloadConfig":
@@ -44,6 +46,8 @@ class CpuMoEOffloadConfig:
             backend=envs.VLLM_ASCEND_CPU_MOE_BACKEND,
             resident_npu_experts=envs.VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS,
             log_timings=envs.VLLM_ASCEND_CPU_MOE_LOG_TIMINGS,
+            collect_phase_metrics=envs.VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS,
+            profile_detailed=envs.VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED,
         )
         config.validate_mvp()
         return config

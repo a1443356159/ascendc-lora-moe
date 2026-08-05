@@ -42,6 +42,10 @@ from vllm_ascend.ops.fused_moe.cpu_offload.method import (
 from vllm_ascend.ops.fused_moe.experts_selector import select_experts, zero_experts_compute
 from vllm_ascend.ops.fused_moe.moe_comm_method import AllGatherCommImpl, FusedExpertsResult, setup_moe_comm_method
 from vllm_ascend.ops.fused_moe.moe_runtime_args import build_fused_experts_input
+from vllm_ascend.ops.fused_moe.routing_stats import (
+    MoERoutingStatsConfig,
+    RoutedExpertStats,
+)
 from vllm_ascend.quantization.methods.base import get_moe_num_logical_experts
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -95,6 +99,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         super().__init__(moe=moe)
         self.dynamic_eplb = get_ascend_config().eplb_config.dynamic_eplb
         self.tid2eid = tid2eid
+        self.routing_stats = RoutedExpertStats(
+            MoERoutingStatsConfig.from_env(), cpu_offload=False
+        )
 
     @property
     def is_monolithic(self) -> bool:
@@ -179,6 +186,16 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             tid2eid=self.tid2eid,
             input_ids=input_ids,
         )
+        routing_stats = getattr(self, "routing_stats", None)
+        if routing_stats is not None and routing_stats.enabled:
+            routing_stats.record(
+                layer=layer,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                in_profile_run=bool(
+                    getattr(get_forward_context(), "in_profile_run", False)
+                ),
+            )
         if layer.vllm_config.model_config is not None and layer.vllm_config.model_config.enable_return_routed_experts:
             capturer = getattr(layer, "_ascend_routed_experts_capturer", None)
             if capturer is not None:

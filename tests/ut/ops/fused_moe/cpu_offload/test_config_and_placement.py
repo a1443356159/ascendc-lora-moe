@@ -30,6 +30,8 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_BACKEND",
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
+    "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
+    "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
 )
 
 
@@ -109,6 +111,22 @@ def test_offload_flag_rejects_values_outside_zero_or_one(monkeypatch: pytest.Mon
 
     with pytest.raises(ValueError, match="must be 0 or 1"):
         CpuMoEOffloadConfig.from_env()
+
+
+def test_enabled_config_reads_phase_metrics_flag(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS", "1")
+
+    assert CpuMoEOffloadConfig.from_env().collect_phase_metrics
+
+
+def test_enabled_config_reads_detailed_profile_flag(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED", "1")
+
+    assert CpuMoEOffloadConfig.from_env().profile_detailed
 
 
 @pytest.mark.parametrize(

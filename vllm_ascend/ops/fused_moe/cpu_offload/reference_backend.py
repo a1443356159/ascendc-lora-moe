@@ -17,14 +17,50 @@
 
 """Correctness-first PyTorch implementation of CPU routed experts."""
 
+import time
+
 import torch
 import torch.nn.functional as F
+
+from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
+    BACKEND_TIMING_NAMES,
+    CpuMoEBackendMetrics,
+)
 
 
 class TorchReferenceCpuMoEBackend:
     """Run active experts in FP32 while retaining weights in their input dtype."""
 
+    def __init__(
+        self, detailed_metrics: CpuMoEBackendMetrics | None = None
+    ) -> None:
+        self.detailed_metrics = detailed_metrics or CpuMoEBackendMetrics(False)
+
     def forward(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.detailed_metrics.enabled:
+            return self._forward_profiled(
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                w13_weight,
+                w2_weight,
+            )
+        return self._forward_unprofiled(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w13_weight,
+            w2_weight,
+        )
+
+    def _forward_unprofiled(
         self,
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
@@ -49,6 +85,78 @@ class TorchReferenceCpuMoEBackend:
             output.index_add_(0, token_indices, expert_output * routing_weights)
 
         return output.to(dtype=hidden_states.dtype)
+
+    def _forward_profiled(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        timings_ns = {name: 0 for name in BACKEND_TIMING_NAMES}
+        backend_started = time.perf_counter_ns()
+
+        started = time.perf_counter_ns()
+        self._validate_inputs(hidden_states, topk_ids, topk_weights, w13_weight, w2_weight)
+        timings_ns["validation"] += time.perf_counter_ns() - started
+
+        started = time.perf_counter_ns()
+        output = torch.zeros(hidden_states.shape, dtype=torch.float32, device="cpu")
+        timings_ns["output_init"] += time.perf_counter_ns() - started
+
+        started = time.perf_counter_ns()
+        active_expert_ids = torch.unique(topk_ids)
+        timings_ns["expert_discovery"] += time.perf_counter_ns() - started
+
+        for expert_id_tensor in active_expert_ids:
+            started = time.perf_counter_ns()
+            expert_id = int(expert_id_tensor.item())
+            token_indices, slot_indices = torch.where(topk_ids == expert_id)
+            expert_input = hidden_states[token_indices].float()
+            timings_ns["dispatch_gather"] += time.perf_counter_ns() - started
+
+            started = time.perf_counter_ns()
+            w13_expert = w13_weight[expert_id].float()
+            timings_ns["w13_weight_cast"] += time.perf_counter_ns() - started
+
+            started = time.perf_counter_ns()
+            gate_up = F.linear(expert_input, w13_expert)
+            timings_ns["w13_gemm"] += time.perf_counter_ns() - started
+
+            started = time.perf_counter_ns()
+            gate, up = gate_up.chunk(2, dim=-1)
+            intermediate = F.silu(gate) * up
+            timings_ns["activation"] += time.perf_counter_ns() - started
+
+            started = time.perf_counter_ns()
+            w2_expert = w2_weight[expert_id].float()
+            timings_ns["w2_weight_cast"] += time.perf_counter_ns() - started
+
+            started = time.perf_counter_ns()
+            expert_output = F.linear(intermediate, w2_expert)
+            timings_ns["w2_gemm"] += time.perf_counter_ns() - started
+
+            started = time.perf_counter_ns()
+            routing_weights = topk_weights[token_indices, slot_indices].float().unsqueeze(-1)
+            output.index_add_(0, token_indices, expert_output * routing_weights)
+            timings_ns["weighted_reduction"] += time.perf_counter_ns() - started
+
+        started = time.perf_counter_ns()
+        result = output.to(dtype=hidden_states.dtype)
+        timings_ns["output_cast"] += time.perf_counter_ns() - started
+        backend_total_ns = time.perf_counter_ns() - backend_started
+        attributed_names = BACKEND_TIMING_NAMES[:-2]
+        attributed_ns = sum(timings_ns[name] for name in attributed_names)
+        timings_ns["unattributed"] = max(0, backend_total_ns - attributed_ns)
+        timings_ns["backend_total"] = backend_total_ns
+        self.detailed_metrics.record(
+            tokens=int(hidden_states.shape[0]),
+            routed_slots=int(topk_ids.numel()),
+            active_experts=int(active_expert_ids.numel()),
+            timings_ms={name: value / 1_000_000 for name, value in timings_ns.items()},
+        )
+        return result
 
     @staticmethod
     def _validate_inputs(

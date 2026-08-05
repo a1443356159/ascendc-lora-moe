@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+COMMON_PATH = Path(__file__).parents[3] / "benchmarks" / "cpu_moe_offload" / "cpu_profile_common.py"
+SPEC = importlib.util.spec_from_file_location("cpu_moe_profile_common", COMMON_PATH)
+assert SPEC is not None and SPEC.loader is not None
+COMMON = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = COMMON
+SPEC.loader.exec_module(COMMON)
+
+
+def _phase_snapshot():
+    return {
+        "enabled": True,
+        "layers": [
+            {
+                "layer_index": index,
+                "buckets": {
+                    bucket: {
+                        "calls": calls,
+                        "tokens": tokens,
+                        "active_experts_mean": active,
+                        "timing": {
+                            "d2h": {"total_ms": 1.0},
+                            "cpu": {"total_ms": 90.0},
+                            "h2d": {"total_ms": 2.0},
+                            "total": {"total_ms": 100.0},
+                        },
+                    }
+                    for bucket, calls, tokens, active in (
+                        ("multi_token_forward", 1, 128, 64.0),
+                        ("single_token_forward", 15, 15, 8.0),
+                    )
+                },
+            }
+            for index in range(2)
+        ],
+    }
+
+
+def _backend_snapshot():
+    timing_names = (
+        "validation",
+        "output_init",
+        "expert_discovery",
+        "dispatch_gather",
+        "w13_weight_cast",
+        "w13_gemm",
+        "activation",
+        "w2_weight_cast",
+        "w2_gemm",
+        "weighted_reduction",
+        "output_cast",
+        "unattributed",
+        "backend_total",
+    )
+    return {
+        "enabled": True,
+        "layers": [
+            {
+                "layer_index": index,
+                "buckets": {
+                    bucket: {
+                        "calls": calls,
+                        "tokens": tokens,
+                        "routed_slots": tokens * 8,
+                        "active_experts_mean": active,
+                        "timing": {
+                            name: {
+                                "total_ms": 90.0 if name == "backend_total" else 90.0 / 12,
+                                "mean_ms": (90.0 if name == "backend_total" else 90.0 / 12) / calls,
+                            }
+                            for name in timing_names
+                        },
+                    }
+                    for bucket, calls, tokens, active in (
+                        ("multi_token_forward", 1, 128, 64.0),
+                        ("single_token_forward", 15, 15, 8.0),
+                    )
+                },
+            }
+            for index in range(2)
+        ],
+    }
+
+
+def test_profile_summary_accounts_for_request_and_backend_operations():
+    request = {
+        "input_tokens": 128,
+        "output_tokens": 16,
+        "wall_seconds": 0.5,
+        "ttft_seconds": 0.2,
+        "mean_itl_seconds": 0.02,
+        "decode_tokens_per_second": 50.0,
+    }
+    runtime = {
+        "torch_num_threads": 1,
+        "torch_num_interop_threads": 1,
+        "cpu_affinity": [0, 1],
+        "layer_count": 2,
+        "expert_tensors": {
+            "backend": "TorchReferenceCpuMoEBackend",
+            "w13_shape": [128, 1536, 2048],
+            "w2_shape": [128, 2048, 768],
+            "weight_dtype": "torch.bfloat16",
+            "weight_device": "cpu",
+        },
+    }
+
+    summary = COMMON.build_profile_summary(
+        request,
+        _phase_snapshot(),
+        _backend_snapshot(),
+        runtime,
+    )
+
+    assert summary["request_accounting"]["moe_total_ms"] == pytest.approx(400.0)
+    assert summary["request_accounting"]["moe_share_percent"] == pytest.approx(80.0)
+    decode = summary["buckets"]["decode"]
+    assert decode["calls_per_layer"] == 15
+    assert decode["outer_phases"]["cpu"]["percent_of_moe"] == pytest.approx(90.0)
+    assert decode["backend_ms_per_step"] == pytest.approx(12.0)
+    assert "torch_reference breakdown" in COMMON.render_profile_markdown(summary)
+
+
+def test_profile_summary_rejects_mismatched_layers():
+    backend = _backend_snapshot()
+    backend["layers"].pop()
+    with pytest.raises(ValueError, match="matching layers"):
+        COMMON.build_profile_summary(
+            {"wall_seconds": 1.0},
+            _phase_snapshot(),
+            backend,
+            {},
+        )

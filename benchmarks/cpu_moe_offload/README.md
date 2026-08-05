@@ -39,10 +39,17 @@ export ASCEND_RT_VISIBLE_DEVICES=0
 export SOC_VERSION=ascend910b2
 export VLLM_VERSION=0.22.1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_ALLOW_INSECURE_SERIALIZATION=1
 export VLLM_BATCH_INVARIANT=0
 export TASK_QUEUE_ENABLE=1
 export OMP_NUM_THREADS=1
 ```
+
+The routing-profile runner uses vLLM V1 `LLM.apply_model()` to reset and read
+worker-local counters. vLLM serializes that callable with cloudpickle only when
+`VLLM_ALLOW_INSECURE_SERIALIZATION=1`. Use this setting only for this trusted,
+local offline runner; do not expose an engine with insecure serialization to
+untrusted RPC clients.
 
 The script sets the CPU MoE variables for `--mode offload`. Set timing logs
 explicitly if needed:
@@ -200,3 +207,116 @@ with `npu-smi` until a stable programmatic sampler is added.
 ```bash
 pytest -q tests/ut/benchmarks/test_cpu_moe_offload_common.py
 ```
+
+## Routed-expert heatmaps
+
+`run_routing_profile.py` collects logical routed-expert frequencies without
+moving expert computation to CPU. The primary profiling mode uses the existing
+two-NPU full-model topology (`TP=2`, expert parallelism enabled) and keeps the
+histogram counters on NPU until each task group finishes.
+
+Inspect the built-in text smoke workload without loading a model:
+
+```bash
+python benchmarks/cpu_moe_offload/run_routing_profile.py \
+  --model "${CPU_MOE_MODEL}" \
+  --mode npu \
+  --suite text \
+  --profile-size smoke \
+  --print-plan
+```
+
+Run the full built-in text profile on two NPUs:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+
+python benchmarks/cpu_moe_offload/run_routing_profile.py \
+  --model "${CPU_MOE_MODEL}" \
+  --mode npu \
+  --suite text \
+  --profile-size full
+```
+
+Remote-sensing images are supplied through a local JSONL manifest. The
+repository does not download or bundle a dataset. Paths are resolved relative
+to the manifest:
+
+```json
+{"id":"scene-001","task":"scene_classification","prompt":"判断主要场景类别并给出依据。","images":["images/scene-001.png"],"max_tokens":32}
+{"id":"change-001","task":"temporal_change_detection","prompt":"指出两期影像最明显的变化。","images":["images/before.png","images/after.png"],"max_tokens":48}
+```
+
+Supported image tasks are `scene_classification`, `object_inventory`,
+`spatial_relation`, `detailed_caption`, and `temporal_change_detection`. The
+first four require one image; temporal change detection requires two.
+
+```bash
+python benchmarks/cpu_moe_offload/run_routing_profile.py \
+  --model "${CPU_MOE_MODEL}" \
+  --mode npu \
+  --suite all \
+  --manifest /path/to/remote-sensing-cases.jsonl \
+  --profile-size full
+```
+
+The default `count` mode launches one histogram update per MoE layer. Use
+`--stats-metrics count_and_mass` only when routing-weight mass is required.
+Worker-local snapshots, task aggregates, Top-8/16/32 slot coverage, optional
+routing-mass coverage, and the general-vs-remote distribution comparison are
+written below:
+
+```text
+/workspace/lyt/results/moe-routing-profile/<run>/routing_stats/
+```
+
+## CPU MoE HPC profile
+
+CPU performance profiling is intentionally separate from routed-expert task
+analysis. `run_cpu_profile.py` executes exactly one deterministic token
+workload, disables routing histograms, and enables detailed operation timing
+inside the `torch_reference` backend.
+
+Inspect the plan without loading the model:
+
+```bash
+python benchmarks/cpu_moe_offload/run_cpu_profile.py \
+  --model "${CPU_MOE_MODEL}" \
+  --print-plan
+```
+
+Run the default P0 workload (`128` input tokens, `16` forced output tokens):
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+
+python benchmarks/cpu_moe_offload/run_cpu_profile.py \
+  --model "${CPU_MOE_MODEL}" \
+  --input-tokens 128 \
+  --output-tokens 16
+```
+
+The profiler writes:
+
+```text
+/workspace/lyt/results/cpu-moe-profile/<run>/
+├── environment.json
+├── request.json
+├── cpu_profile.json
+└── cpu_profile_summary.md
+```
+
+The summary reports request accounting, prefill/decode D2H/CPU/H2D phases,
+per-layer distributions, slowest layers, and the following reference-backend
+operations:
+
+```text
+validation, output_init, expert_discovery, dispatch_gather,
+w13_weight_cast, w13_gemm, activation, w2_weight_cast, w2_gemm,
+weighted_reduction, output_cast, unattributed
+```
+
+Detailed backend timing is controlled by
+`VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED=1`. The runner enables it automatically;
+normal CPU-offload execution leaves it disabled and follows the uninstrumented
+backend path.

@@ -27,9 +27,13 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.layer import UnquantizedFusedMoEMethod
 
+from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
+    CpuMoEBackendMetrics,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.factory import create_cpu_moe_backend
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
+from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import CpuMoEPhaseMetrics
 from vllm_ascend.ops.fused_moe.cpu_offload.weight_utils import (
     register_cpu_expert_parameters,
     restore_cpu_expert_parameters,
@@ -37,6 +41,10 @@ from vllm_ascend.ops.fused_moe.cpu_offload.weight_utils import (
 )
 from vllm_ascend.ops.fused_moe.experts_selector import select_experts
 from vllm_ascend.ops.fused_moe.moe_comm_method import FusedExpertsResult
+from vllm_ascend.ops.fused_moe.routing_stats import (
+    MoERoutingStatsConfig,
+    RoutedExpertStats,
+)
 
 MVP_ARCHITECTURE = "Qwen3VLMoeForConditionalGeneration"
 MVP_HIDDEN_SIZE = 2048
@@ -149,8 +157,15 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
         super().__init__(moe=moe)
         self.config = config
         self.tid2eid = tid2eid
-        self.backend = create_cpu_moe_backend(config.backend)
+        self.backend_metrics = CpuMoEBackendMetrics(config.profile_detailed)
+        self.backend = create_cpu_moe_backend(
+            config.backend, detailed_metrics=self.backend_metrics
+        )
         self.placement: ExpertPlacement | None = None
+        self.routing_stats = RoutedExpertStats(
+            MoERoutingStatsConfig.from_env(), cpu_offload=True
+        )
+        self.phase_metrics = CpuMoEPhaseMetrics(config.collect_phase_metrics)
 
     @property
     def is_monolithic(self) -> bool:
@@ -252,7 +267,8 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
             mc2_mask=mc2_mask,
         )
 
-        input_ids = getattr(get_forward_context(), "input_ids", None)
+        forward_context = get_forward_context()
+        input_ids = getattr(forward_context, "input_ids", None)
         topk_weights, topk_ids = select_experts(
             hidden_states=x,
             router_logits=router_logits,
@@ -273,16 +289,37 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
             random_scores = torch.rand(topk_ids.shape[0], num_experts, device=topk_ids.device)
             topk_ids = torch.argsort(random_scores, dim=1)[:, : topk_ids.shape[1]].to(topk_ids.dtype)
 
+        phase_metrics = getattr(self, "phase_metrics", None)
+        collect_phase_metrics = phase_metrics is not None and phase_metrics.enabled
+        measure_phases = self.config.log_timings or collect_phase_metrics
         if self.config.log_timings:
             torch.npu.synchronize()
+        if measure_phases:
             total_start = time.perf_counter()
             d2h_start = total_start
         hidden_states_cpu = x.to(device="cpu")
         topk_ids_cpu = topk_ids.to(device="cpu", dtype=torch.int64)
         topk_weights_cpu = topk_weights.to(device="cpu", dtype=torch.float32)
-        if self.config.log_timings:
+        if measure_phases:
             d2h_ms = (time.perf_counter() - d2h_start) * 1000
+        routing_stats = getattr(self, "routing_stats", None)
+        if routing_stats is not None and routing_stats.enabled:
+            stats_device = routing_stats.resolved_device_type()
+            routing_stats.record(
+                layer=layer,
+                topk_ids=topk_ids_cpu if stats_device == "cpu" else topk_ids,
+                topk_weights=(
+                    topk_weights_cpu if stats_device == "cpu" else topk_weights
+                ),
+                in_profile_run=bool(
+                    getattr(forward_context, "in_profile_run", False)
+                ),
+            )
+        if measure_phases:
             cpu_start = time.perf_counter()
+        backend_metrics = getattr(self, "backend_metrics", None)
+        if backend_metrics is not None and backend_metrics.enabled:
+            backend_metrics.bind_layer(layer)
         output_cpu = self.backend.forward(
             hidden_states=hidden_states_cpu,
             topk_ids=topk_ids_cpu,
@@ -290,20 +327,33 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
             w13_weight=layer.w13_weight,
             w2_weight=layer.w2_weight,
         )
-        if self.config.log_timings:
+        if measure_phases:
             cpu_ms = (time.perf_counter() - cpu_start) * 1000
             h2d_start = time.perf_counter()
         routed_out = output_cpu.to(device=x.device, dtype=x.dtype)
         if self.config.log_timings:
             torch.npu.synchronize()
+        if measure_phases:
             h2d_ms = (time.perf_counter() - h2d_start) * 1000
             total_ms = (time.perf_counter() - total_start) * 1000
+            active_experts = int(torch.unique(topk_ids_cpu).numel())
+        if collect_phase_metrics:
+            phase_metrics.record(
+                layer=layer,
+                tokens=int(x.shape[0]),
+                active_experts=active_experts,
+                d2h_ms=d2h_ms,
+                cpu_ms=cpu_ms,
+                h2d_ms=h2d_ms,
+                total_ms=total_ms,
+            )
+        if self.config.log_timings:
             logger.info(
                 "CPU MoE timing: layer=%s, tokens=%d, active_experts=%d, "
                 "d2h_ms=%.3f, cpu_ms=%.3f, h2d_ms=%.3f, total_ms=%.3f",
                 getattr(layer, "layer_name", "unknown"),
                 x.shape[0],
-                torch.unique(topk_ids_cpu).numel(),
+                active_experts,
                 d2h_ms,
                 cpu_ms,
                 h2d_ms,

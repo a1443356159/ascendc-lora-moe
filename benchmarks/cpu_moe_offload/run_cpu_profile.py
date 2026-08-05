@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+
+"""Single-request HPC profiler for the CPU MoE torch reference backend."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import json
+import os
+import platform
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from common import build_repeated_token_prompt, calculate_latency_metrics  # noqa: E402
+from cpu_profile_common import (  # noqa: E402
+    build_profile_summary,
+    render_profile_markdown,
+)
+
+PROFILE_SEED_TEXT = (
+    "This deterministic systems benchmark passage is repeated to create an exact "
+    "token workload for CPU MoE performance analysis. "
+)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Profile one deterministic CPU MoE request with detailed backend timings."
+    )
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--input-tokens", type=int, default=128)
+    parser.add_argument("--output-tokens", type=int, default=16)
+    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=128)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=Path("/workspace/lyt/results/cpu-moe-profile"),
+    )
+    parser.add_argument("--print-plan", action="store_true")
+    return parser.parse_args()
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.input_tokens <= 0 or args.output_tokens <= 0:
+        raise ValueError("input-tokens and output-tokens must be positive")
+    if args.max_num_batched_tokens <= 0:
+        raise ValueError("max-num-batched-tokens must be positive")
+    if args.max_model_len < args.input_tokens + args.output_tokens:
+        raise ValueError("max-model-len must cover input-tokens + output-tokens")
+
+
+def configure_environment() -> None:
+    os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    os.environ.setdefault("VLLM_VERSION", "0.22.1")
+    os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
+    os.environ["VLLM_BATCH_INVARIANT"] = "0"
+    os.environ["VLLM_ASCEND_CPU_MOE_OFFLOAD"] = "1"
+    os.environ["VLLM_ASCEND_CPU_MOE_BACKEND"] = "torch_reference"
+    os.environ["VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS"] = "0"
+    os.environ["VLLM_ASCEND_CPU_MOE_LOG_TIMINGS"] = "0"
+    os.environ["VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS"] = "1"
+    os.environ["VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED"] = "1"
+    os.environ["VLLM_ASCEND_MOE_ROUTING_STATS"] = "0"
+
+
+def print_plan(args: argparse.Namespace) -> None:
+    print(
+        json.dumps(
+            {
+                "workload": "p0",
+                "requests": 1,
+                "input_tokens": args.input_tokens,
+                "output_tokens": args.output_tokens,
+                "tensor_parallel_size": 1,
+                "expert_parallel": False,
+                "cpu_backend": "torch_reference",
+                "resident_npu_experts": 0,
+                "routing_histogram": False,
+                "detailed_backend_timing": True,
+                "max_num_batched_tokens": args.max_num_batched_tokens,
+            },
+            indent=2,
+        )
+    )
+
+
+def make_output_dir(args: argparse.Namespace) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    output = args.output_root / (
+        f"{timestamp}-p0-in{args.input_tokens}-out{args.output_tokens}"
+    )
+    output.mkdir(parents=True, exist_ok=False)
+    return output
+
+
+def write_json(path: Path, value: Any) -> None:
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
+    def package_version(name: str) -> str | None:
+        try:
+            return importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    def git_value(*arguments: str) -> str | None:
+        try:
+            return subprocess.run(
+                ("git", "-C", str(SCRIPT_DIR.parents[1]), *arguments),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            return None
+
+    tracked_environment = (
+        "ASCEND_RT_VISIBLE_DEVICES",
+        "SOC_VERSION",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "GOMP_CPU_AFFINITY",
+        "TASK_QUEUE_ENABLE",
+        "VLLM_ALLOW_INSECURE_SERIALIZATION",
+        "VLLM_BATCH_INVARIANT",
+        "VLLM_ASCEND_CPU_MOE_OFFLOAD",
+        "VLLM_ASCEND_CPU_MOE_BACKEND",
+        "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
+        "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
+        "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
+        "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
+        "VLLM_ASCEND_MOE_ROUTING_STATS",
+    )
+    return {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "platform": {
+            "system": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "python": platform.python_version(),
+            "processor": platform.processor(),
+        },
+        "packages": {
+            name: package_version(name)
+            for name in ("torch", "torch-npu", "vllm", "vllm-ascend", "transformers")
+        },
+        "environment": {name: os.getenv(name) for name in tracked_environment},
+        "repository": {
+            "branch": git_value("branch", "--show-current"),
+            "commit": git_value("rev-parse", "HEAD"),
+            "status": git_value("status", "--short"),
+        },
+        "arguments": {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in vars(args).items()
+        },
+    }
+
+
+def main() -> int:
+    """Load once, execute one deterministic request, and write an HPC report."""
+    args = parse_args()
+    validate_args(args)
+    configure_environment()
+    if args.print_plan:
+        print_plan(args)
+        return 0
+
+    output_dir = make_output_dir(args)
+    write_json(output_dir / "environment.json", environment_snapshot(args))
+    print(f"Results: {output_dir}", flush=True)
+
+    from vllm import LLM, SamplingParams
+    from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
+        reset_cpu_moe_backend_metrics,
+        snapshot_cpu_moe_backend_metrics,
+        snapshot_cpu_moe_runtime,
+    )
+    from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import (
+        reset_cpu_moe_phase_metrics,
+        snapshot_cpu_moe_phase_metrics,
+    )
+
+    llm = LLM(
+        model=args.model,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        enable_expert_parallel=False,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        max_num_seqs=1,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        enable_chunked_prefill=True,
+        max_model_len=args.max_model_len,
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        seed=args.seed,
+        disable_log_stats=False,
+        language_model_only=True,
+    )
+    tokenizer = llm.get_tokenizer()
+    seed_token_ids = tokenizer.encode(PROFILE_SEED_TEXT, add_special_tokens=False)
+    prompt_token_ids = build_repeated_token_prompt(
+        seed_token_ids,
+        args.input_tokens,
+        tokenizer.bos_token_id,
+    )
+    sampling_params = SamplingParams(
+        temperature=0.0,
+        max_tokens=args.output_tokens,
+        ignore_eos=True,
+        seed=args.seed,
+    )
+
+    llm.apply_model(reset_cpu_moe_phase_metrics)
+    llm.apply_model(reset_cpu_moe_backend_metrics)
+    started = time.perf_counter()
+    request_output = llm.generate(
+        {"prompt_token_ids": prompt_token_ids},
+        sampling_params=sampling_params,
+        use_tqdm=False,
+    )[0]
+    wall_seconds = time.perf_counter() - started
+    completion = request_output.outputs[0]
+    latency = calculate_latency_metrics(
+        input_tokens=len(request_output.prompt_token_ids or ()),
+        output_tokens=len(completion.token_ids),
+        wall_seconds=wall_seconds,
+        request_metrics=request_output.metrics,
+    )
+    request = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "workload": "p0",
+        "input_tokens": len(request_output.prompt_token_ids or ()),
+        "output_tokens": len(completion.token_ids),
+        "finish_reason": completion.finish_reason,
+        "output_text": completion.text,
+        **latency,
+    }
+
+    phase_results = llm.apply_model(snapshot_cpu_moe_phase_metrics)
+    backend_results = llm.apply_model(snapshot_cpu_moe_backend_metrics)
+    runtime_results = llm.apply_model(snapshot_cpu_moe_runtime)
+    if len(phase_results) != 1 or len(backend_results) != 1 or len(runtime_results) != 1:
+        raise RuntimeError("CPU profile requires exactly one worker")
+    phase_metrics = phase_results[0]
+    backend_metrics = backend_results[0]
+    runtime = runtime_results[0]
+    summary = build_profile_summary(request, phase_metrics, backend_metrics, runtime)
+    profile = {
+        "schema_version": 1,
+        "request": request,
+        "runtime": runtime,
+        "phase_metrics": phase_metrics,
+        "backend_metrics": backend_metrics,
+        "summary": summary,
+    }
+    write_json(output_dir / "request.json", request)
+    write_json(output_dir / "cpu_profile.json", profile)
+    (output_dir / "cpu_profile_summary.md").write_text(
+        render_profile_markdown(summary), encoding="utf-8"
+    )
+    print(f"Completed: {output_dir / 'cpu_profile_summary.md'}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

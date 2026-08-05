@@ -22,7 +22,12 @@ import torch
 
 from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.method import AscendCpuOffloadFusedMoEMethod
+from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import (
+    MULTI_TOKEN_BUCKET,
+    CpuMoEPhaseMetrics,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
+from vllm_ascend.ops.fused_moe.routing_stats import MoERoutingStatsConfig, RoutedExpertStats
 
 
 def test_method_selects_experts_once_and_passes_routing_to_cpu_backend(monkeypatch):
@@ -32,6 +37,10 @@ def test_method_selects_experts_once_and_passes_routing_to_cpu_backend(monkeypat
     method.placement = ExpertPlacement.from_resident_count(num_experts=3, resident_npu_experts=0)
     method.backend = MagicMock()
     method.backend.forward.return_value = torch.full((2, 3), 4.0)
+    method.phase_metrics = CpuMoEPhaseMetrics(enabled=True)
+    method.routing_stats = RoutedExpertStats(
+        MoERoutingStatsConfig(enabled=True, device="cpu"), cpu_offload=True
+    )
 
     topk_ids = torch.tensor([[0, 2], [1, 0]], dtype=torch.int32)
     topk_weights = torch.tensor([[0.75, 0.25], [0.6, 0.4]])
@@ -43,6 +52,8 @@ def test_method_selects_experts_once_and_passes_routing_to_cpu_backend(monkeypat
     )
 
     layer = SimpleNamespace(
+        layer_name="model.layers.0.mlp.experts",
+        global_num_experts=3,
         w13_weight=torch.empty(3, 4, 3, dtype=torch.bfloat16),
         w2_weight=torch.empty(3, 3, 2, dtype=torch.bfloat16),
         zero_expert_num=0,
@@ -66,3 +77,9 @@ def test_method_selects_experts_once_and_passes_routing_to_cpu_backend(monkeypat
     torch.testing.assert_close(backend_arguments["topk_ids"], topk_ids.to(torch.int64))
     torch.testing.assert_close(backend_arguments["topk_weights"], topk_weights)
     torch.testing.assert_close(result.routed_out, torch.full((2, 3), 4.0, dtype=torch.bfloat16))
+    phase_bucket = method.phase_metrics.snapshot()["buckets"][MULTI_TOKEN_BUCKET]
+    assert phase_bucket["calls"] == 1
+    assert phase_bucket["tokens"] == 2
+    assert phase_bucket["active_experts_sum"] == 3
+    routing_bucket = method.routing_stats.snapshot()["buckets"][MULTI_TOKEN_BUCKET]
+    assert routing_bucket["expert_counts"] == [2, 1, 1]

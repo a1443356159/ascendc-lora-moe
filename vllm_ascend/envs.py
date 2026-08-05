@@ -133,6 +133,35 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS": lambda: _parse_boolean_flag(
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS", "0"
     ),
+    # Whether to collect logical routed-expert frequency statistics. Valid
+    # values: 0/1; default: 0. Non-sensitive. Collection adds work to every
+    # MoE layer, so it remains opt-in.
+    "VLLM_ASCEND_MOE_ROUTING_STATS": lambda: _parse_boolean_flag(
+        "VLLM_ASCEND_MOE_ROUTING_STATS", "0"
+    ),
+    # Accumulator location for routed-expert statistics. Valid values:
+    # auto/cpu/npu; default: auto. Non-sensitive. "auto" keeps native Ascend
+    # MoE statistics on NPU and reuses CPU copies in CPU-offload mode.
+    "VLLM_ASCEND_MOE_ROUTING_STATS_DEVICE": lambda: os.getenv(
+        "VLLM_ASCEND_MOE_ROUTING_STATS_DEVICE", "auto"
+    ),
+    # Routed-expert metrics. Valid values: count/count_and_mass; default:
+    # count. Non-sensitive. count_and_mass also accumulates routing weights.
+    "VLLM_ASCEND_MOE_ROUTING_STATS_METRICS": lambda: os.getenv(
+        "VLLM_ASCEND_MOE_ROUTING_STATS_METRICS", "count"
+    ),
+    # Collect aggregate D2H / CPU backend / H2D phase timings without adding
+    # explicit NPU synchronizations. Valid values: 0/1; default: 0.
+    # Non-sensitive.
+    "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS": lambda: _parse_boolean_flag(
+        "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS", "0"
+    ),
+    # Collect detailed torch_reference backend timings for offline HPC
+    # profiling. Valid values: 0/1; default: 0. Non-sensitive. This adds
+    # perf_counter calls around individual backend operations.
+    "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED": lambda: _parse_boolean_flag(
+        "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED", "0"
+    ),
 }
 
 # end-env-vars-definition
