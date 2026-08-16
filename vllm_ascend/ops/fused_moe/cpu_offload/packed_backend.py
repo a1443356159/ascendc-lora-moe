@@ -15,6 +15,7 @@ import torch
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     BACKEND_TIMING_NAMES,
     CpuMoEBackendMetrics,
+    expert_route_counts,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.extension import (
     ensure_cpu_moe_extension_loaded,
@@ -85,6 +86,7 @@ class PackedNeonCpuMoEBackend:
             collect_metrics,
         )
         if collect_metrics:
+            route_counts = expert_route_counts(topk_ids, int(w13_weight.shape[0]))
             timing_values = timings_ns.tolist()
             if len(timing_values) != len(BACKEND_TIMING_NAMES):
                 raise RuntimeError(
@@ -93,7 +95,8 @@ class PackedNeonCpuMoEBackend:
             self.detailed_metrics.record(
                 tokens=int(hidden_states.shape[0]),
                 routed_slots=int(topk_ids.numel()),
-                active_experts=int(torch.unique(topk_ids).numel()),
+                active_experts=sum(value > 0 for value in route_counts),
+                expert_token_counts=route_counts,
                 timings_ms={
                     name: value / 1_000_000
                     for name, value in zip(

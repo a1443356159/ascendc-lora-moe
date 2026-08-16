@@ -21,9 +21,14 @@ from vllm_ascend.ops.fused_moe.cpu_offload.backend import CpuMoEBackend
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     CpuMoEBackendMetrics,
 )
-from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import TorchReferenceCpuMoEBackend
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
+    PackedNumaCpuMoEBackend,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.packed_backend import (
     PackedNeonCpuMoEBackend,
+)
+from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import (
+    TorchReferenceCpuMoEBackend,
 )
 
 
@@ -31,6 +36,7 @@ def create_cpu_moe_backend(
     name: str,
     detailed_metrics: CpuMoEBackendMetrics | None = None,
     threads: int = 0,
+    cpu_set: str | None = None,
 ) -> CpuMoEBackend:
     """Create a CPU backend without maintaining mutable global state."""
     if name == "torch_reference":
@@ -38,5 +44,13 @@ def create_cpu_moe_backend(
     if name == "packed_neon":
         return PackedNeonCpuMoEBackend(
             threads=threads, detailed_metrics=detailed_metrics
+        )
+    if name == "packed_numa":
+        if cpu_set is None:
+            raise ValueError("packed_numa requires an explicit CPU set")
+        return PackedNumaCpuMoEBackend(
+            threads=threads,
+            cpu_set=cpu_set,
+            detailed_metrics=detailed_metrics,
         )
     raise ValueError(f"CPU MoE backend {name!r} is not registered")

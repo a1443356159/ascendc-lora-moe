@@ -1,6 +1,6 @@
 # Qwen3-VL CPU MoE Offload 开发日志
 
-> 最后更新：2026-08-05
+> 最后更新：2026-08-16
 > 当前源码：`/workspace/lyt/vllm-ascend-kt`
 > 用途：按分支和提交记录实现内容、验证结果、遗留问题与下一步。该文档记录项目历史，不替代提交信息和测试日志。
 
@@ -28,7 +28,9 @@
 | `feature/qwen3-vl-cpu-moe-offload-mvp` | `5f6faa0c` | Qwen3-VL routed experts CPU offload MVP | MVP 已完成 |
 | `feature/moe-routing-observability` | `6419aef8` | NPU expert 热力图和 CPU phase metrics | observability 已提交 |
 | `feature/cpu-moe-offline-fp32-weights` | `3bde9578` | 离线 FP32 CPU expert 权重及持久化加载 | 已提交并实测 |
-| `feature/cpu-moe-packed-neon-backend` | `ed628dc3` | packed NEON kernel 和 expert-parallel CPU backend | 当前开发分支 |
+| `feature/cpu-moe-packed-neon-backend` | `ed628dc3` | packed NEON kernel 和 expert-parallel CPU backend | 基线已提交 |
+| `feature/cpu-moe-numa-parallel` | `46af7196` | 跨 NUMA expert 分片与 NUMA 内 cooperative kernel | 已集成到 persistent 分支里程碑 |
+| `feature/cpu-moe-persistent-numa-pool` | `46af7196` | 持久 NUMA executor、Prefill scaling/replay 与动态队列 | `THIS COMMIT` 里程碑 |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -403,3 +405,260 @@ BF16 mean abs diff：2.44e-4 / 1.43e-6
 2. 先做短输出 optimized/reference correctness，再运行三次 128/16 CPU profile。
 3. 对比 decode GEMV、prefill GEMM、dispatch/reduction 和外层 D2H/H2D 的新占比。
 4. 根据 profile 决定下一步优先做 NUMA first-touch、并行任务粒度还是 buffer 复用。
+
+## `feature/cpu-moe-numa-parallel`
+
+### `THIS COMMIT`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
+
+目标：突破原 `packed_neon` 在 decode 时“一 expert 一线程、最多约 Top-K 个有效核”
+的并行上限，在多 NUMA 上并行 experts，并用 NUMA 内线程团队协作单个 GEMV/GEMM。
+
+主要变化：
+
+- 新增默认关闭的 `packed_numa` backend，保留 `packed_neon` 和
+  `torch_reference` 回退路径；
+- 新增 `VLLM_ASCEND_CPU_MOE_CPUSET`，要求用户显式给出 CPU MoE 可占用的
+  Linux CPU list，防止静默抢占 CANN/ACL/IRQ cores；
+- Python 拓扑模块校验进程 affinity，从 sysfs 读取 CPU→NUMA 映射，并在总线程数
+  小于 cpuset 时按 NUMA 均衡选核；
+- expert 按逻辑 ID 对 selected NUMA node 数取模稳定分片，W13/W2 保持相同 owner；
+- 新增 NUMA-aware packed weight op。打包前丢弃可安全重建的输出物理页，线程绑核
+  后仅写 owner node 的 experts，通过 first-touch 建立本地 packed 权重；
+- 新增单一总 OpenMP team 和 NUMA 子团队 barrier。不同 NUMA 并行 experts，
+  同一 NUMA 的全部 cores 协作 activation packing、W13、SwiGLU 和 W2；
+- 为原 GEMM 增加不创建嵌套 OpenMP region 的 `PackInputThread`、`GemvThread`、
+  `PackedGemmThread` 入口；现有 serial/parallel API 行为不变；
+- operator 结束前恢复每个线程的原 affinity，绑核或 team size 不符合要求时
+  fail closed；
+- CPU profile 新增 `--cpu-backend packed_numa` 和 `--cpu-cpuset`，在结果中记录
+  resolved CPU IDs、node offsets 和每 node 线程数；
+- 新增完整设计与验收文档 `docs/cpu-moe-numa-parallel-plan.md`。
+
+实际完成的无 NPU 验证：
+
+```text
+python -m compileall：通过
+pytest CPU MoE + benchmark helpers + envs：103 passed, 7 skipped, 14 warnings
+C++ 四个源文件 -fsyntax-only：通过
+C++ 新增 NUMA 源文件 -Wall -Wextra -Werror -fsyntax-only：通过
+packed_numa --print-plan：通过（168 threads，0-143,168-191）
+git diff --check：通过
+```
+
+7 个 skipped 是新增 NUMA C++ operator 数值测试；当前安装的 `_cpu_moe_ext.so`
+仍是上一个提交的二进制，测试按设计等待重编后再执行。14 个 warning 均为环境中
+既有的 `torch.jit.script_method` deprecation warning。
+
+未执行：独立 CPU extension 重编、NUMA C++ 数值测试、真实模型加载、NPU
+correctness 和三轮性能 profile。`format.sh ci` 也未执行，因为当前环境没有
+`pre-commit`，本轮没有安装依赖。遵照项目约束，本轮没有重编仓库或启动 NPU。
+
+已知限制与下一步：
+
+- 第一版 expert owner 使用稳定 modulo，不根据热度或每次路由动态迁移；
+- activation/output workspace 很小，依赖运行线程 first-touch，不单独做 NUMA allocator；
+- 每次 operator 进入/退出执行线程 affinity 保存与恢复，真实 profile 后再决定是否
+  值得引入持久 worker pool；
+- 下一步由用户重编小型扩展，先跑 CPU-only NUMA 数值测试，再比较
+  `packed_neon/20` 与 `packed_numa/24/48/96/168` 的三轮 P0 profile。
+
+## `feature/cpu-moe-persistent-numa-pool`
+
+### `THIS COMMIT` — `perf(moe): add persistent NUMA prefill scheduler`
+
+目标：根据 `packed_numa/24` 和 `/168` 实测消除每层大 OpenMP team、
+重复 affinity 系统调用和全团队小阶段 barrier，同时保留 NUMA-local
+packed 权重。
+
+实测动机（三轮平均）：
+
+```text
+packed_neon/20: request=9.72s, ITL=358ms, decode backend=224ms/token
+packed_numa/24: request=12.30s, ITL=495ms, decode backend=366ms/token
+packed_numa/168: request=27.62s, ITL=1213ms, decode backend=1104ms/token
+```
+
+主要变化：
+
+- 新增 EngineCore 进程级单拓扑持久 NUMA executor，48 个 MoE layer 复用
+  同一组 `std::thread` worker；
+- worker 启动时只绑核一次，空闲时睡眠，每层只通知当前路由计划
+  实际使用的 node/thread；
+- 一个进程只允许一组 `cpu_ids/node_offsets`，后续 backend 拓扑不一致
+  时 fail closed，防止 48 层意外建立多个线程池；
+- decode `M=1` 理想每 expert 4 线程；prefill 根据最大实际 expert M
+  选择 2/4/8/16 线程，再被本 node active-expert 并发度上限约束；
+- 同 node 的 experts 按 wave 并行，小团队只在 W13→SwiGLU→W2
+  真实数据依赖点同步，wave 结束只做 node-local barrier；
+- gather/BF16→FP32 和 weighted reduction 改为调用线程上的紧凑循环，
+  不再为 decode 小数据唤醒全部 worker；
+- 新 fused op 名称带 `persistent`，旧 `_cpu_moe_ext.so` 会明确提示需要重编，
+  不会静默继续跑旧 OpenMP 路径；
+- executor stats 记录 workers/nodes/affinity binds/submissions，CPU profile markdown
+  直接展示，用于确认 binds 不随 layer/token 增长；
+- 新增 `docs/cpu-moe-persistent-numa-pool-plan.md`，并将旧 OpenMP 方案文档
+  标注为历史实验设计。
+
+实际完成的无 NPU 验证：
+
+```text
+pytest CPU MoE + benchmark helpers + envs:
+  重编前 103 passed, 9 skipped, 14 warnings
+  用户重编后 112 passed, 14 warnings
+pytest test_numa_extension.py: 9 passed, 14 warnings
+python -m compileall: 通过
+C++ 五个扩展源文件 -fsyntax-only: 通过
+C++ persistent/NUMA 源文件 -Wall -Wextra -Werror -fsyntax-only: 通过
+packed_numa/168 --print-plan: 通过
+git diff --check: 通过
+```
+
+用户完成了独立 CPU extension 重编，助手未主动启动构建。首次新扩展
+测试为 `8 passed, 1 failed`；唯一失败是 C++ `std::invalid_argument`
+被 PyTorch 正确映射为 Python `ValueError`，而测试错误期待
+`RuntimeError`。修正断言后新 NUMA 测试 9 项全部通过，完整集合
+112 项全部通过。14 个 warning 均为环境中既有
+`torch.jit.script_method` deprecation warning。
+
+未执行：真实 NPU 请求和 24/168 线程性能 profile。
+`ruff`/`format.sh ci` 未执行，因为当前环境
+没有 `ruff`/`pre-commit`，本轮没有安装依赖。
+
+已知限制与下一步：
+
+- executor 当前为单拓扑、同步单 submission，与单卡 TP/EP/PP=1 MVP 一致；
+- team-size 阈值是基于独立 GEMM/GEMV 结果和当前 profile 的首版策略，
+  必须用真实 24/168 结果校准；
+- gather/reduction 暂时串行，只有大 batch profile 证明它们成为瓶颈时才
+  增加阈值并行路径；
+- 下一步跑 `packed_numa/24`，正确性和 binds/submissions 符合预期后
+  直接跑 `/168`。
+
+### `THIS COMMIT`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
+
+目标：在进入动态二维调度前补齐 Prefill 的 input-size/thread scaling 曲线，记录
+每个 expert 的真实 `M` 分布和当前 persistent owner-NUMA 调度决策。
+
+新增计划和实测依据：
+
+- 新增 `docs/cpu-moe-prefill-scheduling-numa-sharding-plan.md`，依次规划
+  Prefill 曲线、动态二维调度和 NUMA intermediate-dimension 权重切片；
+- persistent 24/96/168 线程的 128/16 三轮平均分别为：Prefill backend
+  5.207/6.213/6.329 秒，Decode backend 209.5/246.1/236.2 毫秒/token；
+- 128-token Prefill 平均约 87 个 active experts、每 expert `M` 约 12，不能代表
+  长上下文 GEMM，因此二维调度阈值必须等待更大 input 的真实曲线；
+- 计划固定测试 128/512/2048/4096 tokens，并保留 packed_neon/20 的
+  128/4096 两个端点参考。
+
+主要变化：
+
+- 新增 `run_prefill_curve.py`。父进程按 `packed_numa/24/96/168` 和
+  `packed_neon/20` 建立矩阵；同一 backend/thread 子进程只加载一次模型并依次
+  执行全部 input sizes，避免每个曲线点重复启动 EngineCore；
+- 每个点默认执行一次不计入结果的 warmup 和三次 measured request，使用
+  `output_tokens=1` 隔离 Prefill，并令 token budget 覆盖最大 input；
+- `run_cpu_profile.py` 抽取可复用的 engine/workload/profile runner，新增
+  `--warmup-runs` 和 exact `--output-dir`，原单点命令保持兼容；
+- 修复 Prefill-only 请求没有 Decode calls 时 summary/Markdown 对空 bucket 的处理；
+- backend metrics 增加 expert-M 直方图与 P25/P50/P75/P95，记录每 node routed
+  slots、active experts、最大 M、team size、active workers 和 wave count；
+- current C++ persistent operator 可选返回每 node worker makespan/tail；Python
+  同时兼容已安装的二返回值旧扩展和重编后的三返回值扩展，并校验 C++/Python
+  调度决策一致；
+- 报告根据 Qwen FFN shape 和 attributed W13/W2 时间计算有效 GFLOP/s，以及
+  “每 active expert 权重至少读取一次”的带宽下界；
+- 新增 JSON/CSV/Markdown 聚合曲线和逐点目录，矩阵每完成一个子进程即增量写盘；
+- README 增加完整矩阵命令、输出结构和 chunked/non-chunked 对比约束。
+
+实际完成的无 NPU 验证：
+
+```text
+pytest CPU MoE + benchmark helpers + envs：107 passed，14 warnings
+新增 Prefill curve common tests：2 passed，14 warnings
+python -m compileall（benchmark/CPU MoE/tests）：通过
+numa_fused_moe.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+run_prefill_curve.py --print-plan：4 个 engine processes、14 个 curve points
+git diff --check：通过
+```
+
+首次 pytest 未设置 `TORCH_DEVICE_BACKEND_AUTOLOAD=0`，torch 自动加载
+`torch_npu` 失败；按 CPU-only 测试约束禁用 device backend autoload 后上述测试通过。
+首次 C++ `-Werror` 将 PyTorch 头文件作为普通 include，触发第三方 unused-parameter
+warning；改为 `-isystem` 后项目源文件严格静态编译通过。
+
+未执行：optional CPU extension 重编、真实 node makespan 采集、任何 NPU 模型加载或
+128/512/2048/4096 曲线。旧扩展仍可直接运行曲线并获得 expert-M 和精确的当前调度
+计划，但 node makespan/tail 只有用户重编小型扩展后才会出现。
+
+下一步：用户重编 optional CPU extension 后执行完整 Prefill matrix。取得曲线前不
+实现动态二维调度阈值；曲线产出后以 M 分布、GFLOP/s、带宽下界和 NUMA tail 决定
+tiny/medium/large-M 的任务粒度。
+
+### `THIS COMMIT`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
+
+目标：用分钟内可完成的 CPU-only replay 判断其能否替代完整 48 层曲线，并在真实
+曲线结论基础上消除 Prefill 固定 wave barrier。
+
+完整曲线结论：
+
+```text
+input  packed_numa/24  packed_numa/96  packed_numa/168  packed_neon/20
+128       96.7 GF/s       90.4 GF/s        91.4 GF/s       147.5 GF/s
+512      114.9 GF/s       87.1 GF/s        94.7 GF/s          -
+2048     114.9 GF/s       78.0 GF/s        85.1 GF/s          -
+4096     116.3 GF/s       77.5 GF/s        84.3 GF/s       221.0 GF/s
+```
+
+主要变化：
+
+- 新增 `run_prefill_replay.py` 和纯 Python correlation helper。replay 从完整曲线
+  的 expert-M 直方图确定性重建一个代表层，使用真实 Qwen shape 和一层 FP32
+  sidecar，直接加载独立 CPU `.so`，不导入 vLLM/torch-npu、不初始化 CANN；
+- 输出单层 wall/GEMM/GFLOP/s，并用 Spearman、pairwise ordering、winner
+  agreement 和 normalized slowdown MAPE 与完整曲线比较；
+- 首轮 14 点 replay 的 128-token 20/24 线程与完整结果相差约 4%/1%，但完整矩阵
+  中 24 线程最大误差为 33%，96/168 线程高估约 2.8–3.0 倍；aggregate Spearman
+  为 -0.625、winner agreement 为 0%；
+  因此明确把 replay 定位为单层 kernel/scheduler regression gate，而不是完整
+  NUMA residency 或端到端验收替代品；
+- Prefill 调度改为每 NUMA node 一个原子 expert claim counter，active experts
+  按 M 降序排列；每个 persistent worker 完成整个 W13/SwiGLU/W2 后立即领取下一
+  expert，不再等待固定 wave barrier；
+- Prefill 第一版每 expert 一个 worker，避免在尚未可信的单层大线程 scaling 上
+  引入 tile 阈值；Decode 继续使用原 cooperative team/wave path，避免 M=1 回退；
+- Python scheduler observation 同步支持 `prefill=True`，继续严格校验 C++ node
+  metrics；修复大规模计时中 `expert_wall_ns * work_ns` 的 int64 乘法溢出；
+- 新增 replay route-budget/correlation tests、Prefill scheduler mirror test，以及
+  重编扩展后验证 C++ 动态队列 metric 的数值测试。
+
+已完成的 CPU-only 验证：
+
+```text
+单点 replay：packed_numa/24, input=128，97.57 GFLOP/s（完整曲线 96.71）
+完整 replay：14 points，约 80 秒完成，生成 JSON/Markdown consistency report
+pytest replay + topology + reference：27 passed，14 warnings
+pytest benchmarks + CPU MoE（排除等待重编的新 extension test）：111 passed，14 warnings
+numa_fused_moe.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+python -m compileall + git diff --check：通过
+```
+
+14 个 warning 均为环境中既有 `torch.jit.script_method` deprecation warning。
+
+遵照仓库约束，本轮未重编 optional CPU extension、未加载模型、未启动 NPU。C++
+动态队列的数值测试和 replay-after 需要用户重编独立 CPU `.so` 后执行。最终性能
+验收仍使用完整 128/512/2048/4096 Prefill curve；replay 只用于快速发现算子回退。
+
+提交前整体验证（2026-08-16）：
+
+```text
+pytest selected CPU MoE/NUMA/profile/curve/replay suites：68 passed，14 warnings
+python -m compileall（benchmark/CPU MoE/tests）：通过
+C++ packed/persistent/NUMA/binding 源文件 -fopenmp -Wall -Wextra -Werror
+  -fsyntax-only：通过
+git diff --check：通过
+```
+
+该回归使用用户此前重编并安装的 optional CPU extension，包含 NUMA operator 数值、
+持久 executor 复用和动态 Prefill queue metric 测试。14 个 warning 仍为环境中既有的
+`torch.jit.script_method` deprecation warning。本次整理没有重编 extension、没有加载
+模型，也没有启动 NPU；真实硬件性能数据沿用上文已记录的用户实测结果。

@@ -358,6 +358,49 @@ loading into `[E,N/4,K,4]`; inference then executes route bucketing, dynamic
 expert-parallel W13/SwiGLU/W2 tasks, and weighted reduction in one C++ call.
 The default backend remains `torch_reference`.
 
+### Large-scale NUMA backend
+
+`packed_numa` keeps the same packed FP32 kernels but changes scheduling and
+weight placement. Experts are deterministically sharded across the selected
+NUMA nodes. One process-wide executor creates and pins its workers once, then
+all 48 MoE layers reuse it. Decode retains the cooperative expert path and
+assigns at most four local workers to one expert. Prefill uses one persistent
+worker per expert and a per-node atomic queue ordered by descending expert M:
+an idle worker immediately claims the next complete W13/SwiGLU/W2 task, with
+no fixed expert wave barrier. Only workers used by the current routing plan
+wake up. Weight-packing threads remain pinned while first-touching each
+expert's output pages.
+
+The backend requires an explicit CPU list so it cannot silently occupy CANN,
+ACL, or IRQ cores. On the current 8-node machine, NPU0 uses node6 cores
+144–167. A first large-scale experiment can use the other seven nodes:
+
+```bash
+python tools/build_cpu_moe_extension.py build_ext --inplace
+
+export VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH=\
+/workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32
+
+python benchmarks/cpu_moe_offload/run_cpu_profile.py \
+  --model "${CPU_MOE_MODEL}" \
+  --cpu-backend packed_numa \
+  --cpu-cpuset 0-143,168-191 \
+  --cpu-threads 168 \
+  --input-tokens 128 \
+  --output-tokens 16 \
+  --repeats 3
+```
+
+Confirm the real CANN binding before copying this CPU list. Threads smaller
+than the listed CPU count are selected evenly across its NUMA nodes. Use
+`packed_neon --cpu-threads 20` as the existing same-model baseline. Validate
+the rebuilt persistent path with 24 threads first, then profile 168 threads;
+do not assume all cores are beneficial until the real result confirms it. The
+profile records the resolved CPU IDs, node offsets, threads per node, and
+persistent executor worker/bind/submission statistics. See
+`docs/cpu-moe-persistent-numa-pool-plan.md` for the current scheduler and
+acceptance details.
+
 Run the default P0 workload (`128` input tokens, `16` forced output tokens):
 
 ```bash
@@ -410,7 +453,109 @@ Detailed backend timing is controlled by
 normal CPU-offload execution leaves it disabled and follows the uninstrumented
 backend path.
 
-For `packed_neon`, W13/activation/W2 timings partition the parallel expert
-wall time in proportion to accumulated per-expert task time. They therefore
-remain additive percentages of backend wall time rather than summed worker
-CPU time.
+For `packed_neon` and `packed_numa`, W13/activation/W2 timings partition the
+parallel expert wall time in proportion to accumulated per-expert task time.
+For the persistent executor, each expert phase uses the maximum duration of
+its participating workers before the proportional wall-time partition. The
+reported phases therefore remain additive percentages of backend wall time
+rather than summed worker CPU time.
+
+### Prefill scaling curve
+
+`run_prefill_curve.py` executes the planned 128/512/2048/4096-token Prefill
+matrix. It uses one unmeasured warmup and three measured requests per point,
+forces one output token, and sets the scheduler token budget to the largest
+input so the main curve is not silently chunked. One engine is reused across
+all input sizes for a backend/thread configuration. A fresh child process is
+still required when the persistent thread topology changes.
+
+Inspect the complete matrix without loading a model:
+
+```bash
+python benchmarks/cpu_moe_offload/run_prefill_curve.py \
+  --model "${CPU_MOE_MODEL}" \
+  --cpu-cpuset 0-143,168-191 \
+  --print-plan
+```
+
+Run the full curve:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+export OMP_NUM_THREADS=1
+export VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH=\
+/workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32
+
+python benchmarks/cpu_moe_offload/run_prefill_curve.py \
+  --model "${CPU_MOE_MODEL}" \
+  --cpu-cpuset 0-143,168-191 \
+  --input-tokens 128 512 2048 4096 \
+  --numa-threads 24 96 168 \
+  --warmup-runs 1 \
+  --repeats 3
+```
+
+The default matrix loads three `packed_numa` engines and one `packed_neon/20`
+reference engine. The reference engine only measures the 128 and 4096
+endpoints. Add `--skip-packed-neon-reference` when only the NUMA scaling curve
+is needed.
+
+Every measured report includes the expert-M histogram, current owner-NUMA
+team/wave decisions, derived GFLOP/s, and a lower-bound weight bandwidth.
+Rebuilding the optional CPU extension additionally records each node's worker
+makespan and tail wait. The runner accepts the previous two-output extension
+schema too, so curve collection does not have to wait for that rebuild.
+
+Results are written incrementally, so completed configurations remain usable
+if a later engine fails:
+
+```text
+/workspace/lyt/results/cpu-moe-prefill-curve/<run>/
+├── matrix_plan.json
+├── prefill_curve_summary.json
+├── prefill_curve_summary.csv
+├── prefill_curve_summary.md
+├── packed_numa-t24/
+│   ├── environment.json
+│   ├── case_summary.json
+│   └── in128-out1-r3/
+│       ├── cpu_profile.json
+│       └── cpu_profile_summary.md
+└── ...
+```
+
+Do not compare a row marked `Chunked=True` directly with the single-forward
+curve. The report records actual forward count and tokens per forward so an
+unexpected scheduler split is visible.
+
+### CPU-only single-layer replay
+
+`run_prefill_replay.py` uses a completed full Prefill curve as a routing trace,
+reconstructs one representative layer from its expert-M histogram, and runs
+the real packed CPU operator at the model's full `H=2048`, `I=768`, `E=128`,
+Top-K=8 shape. It loads one FP32 sidecar layer directly and loads the optional
+CPU `.so` without importing vLLM, torch-npu, or initializing CANN.
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
+python benchmarks/cpu_moe_offload/run_prefill_replay.py \
+  --trace-root /workspace/lyt/results/cpu-moe-prefill-curve/\
+20260816T134739Z-p0-prefill-curve \
+  --weights /workspace/lyt/models/\
+Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32/layer-000.safetensors \
+  --cpu-cpuset 0-143,168-191 \
+  --input-tokens 128 512 2048 4096 \
+  --numa-threads 24 96 168 \
+  --warmup-runs 1 \
+  --repeats 3
+```
+
+The report compares replay and full-curve GFLOP/s with Spearman rank,
+pairwise-order agreement, winner agreement, and normalized-slowdown error.
+At 128 tokens, the first calibration found that packed_neon/20 and
+packed_numa/24 replayed within about 4% and 1% of the full result. Across the
+complete matrix, however, the 24-thread error reached 33%, while 96/168-thread
+single-layer replay overestimated full-model throughput by roughly 2.8–3.0x
+and reversed the thread ranking. This makes replay a fast single-layer
+kernel/scheduler regression gate, not a substitute for the full 48-layer
+NUMA-residency and end-to-end NPU curve.

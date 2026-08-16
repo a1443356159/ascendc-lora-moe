@@ -25,6 +25,7 @@ from vllm_ascend.ops.fused_moe.cpu_offload import TorchReferenceCpuMoEBackend
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     BACKEND_TIMING_NAMES,
     CpuMoEBackendMetrics,
+    describe_owner_numa_schedule,
     reset_cpu_moe_backend_metrics,
     snapshot_cpu_moe_backend_metrics,
 )
@@ -155,6 +156,7 @@ def test_reference_backend_detailed_profile_covers_all_operations():
     assert bucket["tokens"] == 2
     assert bucket["routed_slots"] == 4
     assert bucket["active_experts_mean"] == 2
+    assert bucket["distributions"]["expert_m"]["histogram"] == {"2": 2}
     assert set(bucket["timing"]) == set(BACKEND_TIMING_NAMES)
     assert bucket["timing"]["backend_total"]["total_ms"] > 0
     assert all(
@@ -170,6 +172,36 @@ def test_reference_backend_detailed_profile_covers_all_operations():
     assert worker_snapshot["layers"][0]["layer_index"] == 2
     reset_cpu_moe_backend_metrics(model)
     assert metrics.snapshot()["buckets"]["multi_token_forward"]["calls"] == 0
+
+
+def test_backend_metrics_expert_m_percentiles_and_numa_schedule():
+    metrics = CpuMoEBackendMetrics(enabled=True)
+    timings = {name: 0.0 for name in BACKEND_TIMING_NAMES}
+    schedule = describe_owner_numa_schedule([1, 2, 0, 4, 3], [4, 4])
+
+    metrics.record(
+        tokens=5,
+        routed_slots=10,
+        active_experts=4,
+        timings_ms=timings,
+        expert_token_counts=[1, 2, 0, 4, 3],
+        scheduler_observation=schedule,
+    )
+
+    bucket = metrics.snapshot()["buckets"]["multi_token_forward"]
+    expert_m = bucket["distributions"]["expert_m"]
+    assert expert_m["histogram"] == {"1": 1, "2": 1, "3": 1, "4": 1}
+    assert expert_m["p25"] == pytest.approx(1.75)
+    assert expert_m["p50"] == pytest.approx(2.5)
+    assert expert_m["p75"] == pytest.approx(3.25)
+    assert schedule == {
+        "node_routed_slots": [4, 6],
+        "node_active_experts": [2, 2],
+        "node_max_expert_m": [3, 4],
+        "scheduler_team_size": [2, 2],
+        "scheduler_active_threads": [4, 4],
+        "scheduler_waves": [1, 1],
+    }
 
 
 @pytest.mark.parametrize(

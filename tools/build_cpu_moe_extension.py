@@ -31,6 +31,8 @@ setup(
             sources=[
                 str(CPU_MOE_CSRC / "packed_gemm.cpp"),
                 str(CPU_MOE_CSRC / "fused_moe.cpp"),
+                str(CPU_MOE_CSRC / "numa_fused_moe.cpp"),
+                str(CPU_MOE_CSRC / "persistent_numa_pool.cpp"),
                 str(CPU_MOE_CSRC / "torch_binding.cpp"),
             ],
             include_dirs=[str(CPU_MOE_CSRC)],

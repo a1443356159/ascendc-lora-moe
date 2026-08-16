@@ -5,6 +5,7 @@
  * you may not use this file except in compliance with the License.
  */
 
+#include "numa_utils.h"
 #include "packed_gemm.h"
 
 #include <ATen/ATen.h>
@@ -12,6 +13,7 @@
 #include <pybind11/pybind11.h>
 #include <torch/library.h>
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -82,6 +84,83 @@ at::Tensor PackWeight(const at::Tensor& weight, int64_t threads) {
   return packed;
 }
 
+at::Tensor PackWeightNuma(const at::Tensor& weight,
+                          at::IntArrayRef cpu_ids,
+                          at::IntArrayRef node_offsets) {
+  CheckCpuFloatContiguous(weight, "weight");
+  TORCH_CHECK(weight.dim() == 3,
+              "NUMA weight must have shape [E,N,K], got ", weight.sizes());
+  const NumaThreadTopology topology =
+      BuildNumaThreadTopology(cpu_ids.vec(), node_offsets.vec());
+  const int64_t experts = weight.size(0);
+  const int64_t n = weight.size(1);
+  const int64_t k = weight.size(2);
+  TORCH_CHECK(experts > 0 && n > 0 && k > 0,
+              "weight dimensions must be positive");
+  TORCH_CHECK(n % qwen3_moe_gemm::kOutputBlock == 0,
+              "weight output dimension must be divisible by four, got ", n);
+  TORCH_CHECK(experts <= INT32_MAX && n <= INT32_MAX && k <= INT32_MAX,
+              "weight dimensions exceed the packed kernel range");
+
+  const int64_t blocks_per_expert = n / qwen3_moe_gemm::kOutputBlock;
+  at::Tensor packed = at::empty(
+      {experts, blocks_per_expert, k, qwen3_moe_gemm::kOutputBlock},
+      weight.options());
+  DropPagesForFirstTouch(packed.data_ptr(), packed.nbytes());
+  const float* source = weight.data_ptr<float>();
+  float* destination = packed.data_ptr<float>();
+  std::atomic<int> affinity_error{0};
+  std::atomic<int> team_size_error{0};
+  const int previous_dynamic = omp_get_dynamic();
+  omp_set_dynamic(0);
+
+#pragma omp parallel num_threads(topology.ThreadCount())
+  {
+    const int thread = omp_get_thread_num();
+    if (omp_get_num_threads() != topology.ThreadCount()) {
+      team_size_error.store(1, std::memory_order_relaxed);
+    } else {
+      cpu_set_t original_affinity;
+      const int bind_error = BindCurrentThread(topology.cpu_ids[thread],
+                                               &original_affinity);
+      RecordFirstError(&affinity_error, bind_error);
+      const int node = topology.thread_nodes[thread];
+      const int local_rank = topology.thread_local_ranks[thread];
+      const int node_threads = topology.NodeThreads(node);
+      for (int64_t expert = node; expert < experts;
+           expert += topology.NodeCount()) {
+        const float* expert_source = source + expert * n * k;
+        for (int64_t block = local_rank; block < blocks_per_expert;
+             block += node_threads) {
+          float* block_destination =
+              destination + (expert * blocks_per_expert + block) * k *
+                                qwen3_moe_gemm::kOutputBlock;
+          for (int64_t inner = 0; inner < k; ++inner) {
+            for (int64_t lane = 0; lane < qwen3_moe_gemm::kOutputBlock;
+                 ++lane) {
+              block_destination[inner * qwen3_moe_gemm::kOutputBlock + lane] =
+                  expert_source[(block * qwen3_moe_gemm::kOutputBlock + lane) *
+                                    k +
+                                inner];
+            }
+          }
+        }
+      }
+      if (bind_error == 0) {
+        RecordFirstError(&affinity_error,
+                         RestoreCurrentThread(original_affinity));
+      }
+    }
+  }
+  omp_set_dynamic(previous_dynamic);
+  TORCH_CHECK(team_size_error.load() == 0,
+              "OpenMP did not create the requested NUMA packing team");
+  TORCH_CHECK(affinity_error.load() == 0,
+              "Unable to bind/restore NUMA weight packing threads: errno=",
+              affinity_error.load());
+  return packed;
+}
+
 at::Tensor PackedGemm(const at::Tensor& input,
                       const at::Tensor& packed_weight, int64_t threads) {
   CheckCpuFloatContiguous(input, "input");
@@ -121,12 +200,17 @@ at::Tensor PackedGemm(const at::Tensor& input,
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def("cpu_moe_pack_weight(Tensor weight, int threads=1) -> Tensor");
   ops.def(
+      "cpu_moe_pack_weight_numa(Tensor weight, int[] cpu_ids, "
+      "int[] node_offsets) -> Tensor");
+  ops.def(
       "cpu_moe_packed_gemm(Tensor input, Tensor packed_weight, int threads=1) "
       "-> Tensor");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
   ops.impl("cpu_moe_pack_weight", &vllm_ascend::cpu_moe::PackWeight);
+  ops.impl("cpu_moe_pack_weight_numa",
+           &vllm_ascend::cpu_moe::PackWeightNuma);
   ops.impl("cpu_moe_packed_gemm", &vllm_ascend::cpu_moe::PackedGemm);
 }
 

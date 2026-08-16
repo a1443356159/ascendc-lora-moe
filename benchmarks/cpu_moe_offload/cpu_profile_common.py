@@ -34,6 +34,14 @@ def build_profile_summary(
         label: _summarize_bucket(bucket_name, phase_layers, backend_layers)
         for bucket_name, label in BUCKET_LABELS.items()
     }
+    expert_tensors = runtime.get("expert_tensors") or {}
+    hidden_size = expert_tensors.get("hidden_size")
+    intermediate_size = expert_tensors.get("intermediate_size")
+    if hidden_size is not None and intermediate_size is not None:
+        for bucket in buckets.values():
+            bucket["estimated_kernel"] = _estimate_kernel_rates(
+                bucket, int(hidden_size), int(intermediate_size)
+            )
     moe_total_ms = sum(
         bucket["outer_phases"]["moe_total"]["total_ms"]
         for bucket in buckets.values()
@@ -80,6 +88,13 @@ def render_profile_markdown(summary: dict[str, Any]) -> str:
         f"| Worker RSS / HWM | `{process_status.get('VmRSS')}` / `{process_status.get('VmHWM')}` |",
         f"| MoE layers | {runtime.get('layer_count')} |",
         f"| Backend | {expert_tensors.get('backend')} |",
+        f"| Backend threads | {expert_tensors.get('backend_threads')} |",
+        "| Backend NUMA topology | "
+        f"`{expert_tensors.get('backend_topology')}` |",
+        "| Persistent executor | "
+        f"{expert_tensors.get('persistent_executor')} |",
+        "| Executor workers/nodes/binds/submissions | "
+        f"`{expert_tensors.get('executor_stats')}` |",
         "| Experts / logical range | "
         f"{expert_tensors.get('num_experts')} / `{expert_tensors.get('expert_id_range')}` |",
         "| Top-K / resident NPU experts | "
@@ -170,12 +185,12 @@ def render_repeated_profile_markdown(comparison: dict[str, Any]) -> str:
             f"{_format_optional_ms(run['ttft_ms'])} | "
             f"{_format_optional_ms(run['mean_itl_ms'])} | "
             f"{_format_optional(run['decode_tokens_per_second'])} | "
-            f"{_format_ms(run['prefill_backend_ms'])} | "
-            f"{_format_ms(run['prefill_weight_cast_ms'])} | "
-            f"{_format_ms(run['prefill_gemm_ms'])} | "
-            f"{_format_ms(run['decode_backend_ms_per_step'])} | "
-            f"{_format_ms(run['decode_weight_cast_ms_per_step'])} | "
-            f"{_format_ms(run['decode_gemm_ms_per_step'])} |"
+            f"{_format_optional_ms(run['prefill_backend_ms'])} | "
+            f"{_format_optional_ms(run['prefill_weight_cast_ms'])} | "
+            f"{_format_optional_ms(run['prefill_gemm_ms'])} | "
+            f"{_format_optional_ms(run['decode_backend_ms_per_step'])} | "
+            f"{_format_optional_ms(run['decode_weight_cast_ms_per_step'])} | "
+            f"{_format_optional_ms(run['decode_gemm_ms_per_step'])} |"
         )
 
     change = comparison["first_to_last_change_percent"]
@@ -246,10 +261,12 @@ def _build_run_comparison(
     }
 
 
-def _operations_ms_per_step(bucket: dict[str, Any], *names: str) -> float:
+def _operations_ms_per_step(
+    bucket: dict[str, Any], *names: str
+) -> float | None:
     calls = int(bucket["calls_per_layer"])
     total = sum(bucket["backend_breakdown"][name]["total_ms"] for name in names)
-    return total / calls if calls else 0.0
+    return total / calls if calls else None
 
 
 def _seconds_to_ms(value: float | None) -> float | None:
@@ -334,12 +351,18 @@ def _summarize_bucket(
         key=lambda item: (-item["mean_ms_per_call"], item["layer_index"]),
     )[:5]
     calls_per_layer = calls[0]
+    routing_distributions = _merge_bucket_distributions(backend_buckets)
     return {
         "bucket_name": bucket_name,
         "calls_per_layer": calls_per_layer,
         "tokens_per_layer": tokens[0] if min(tokens) == max(tokens) else None,
         "routed_slots_per_layer": backend_buckets[0]["routed_slots"],
+        "tokens_per_forward": tokens[0] / calls_per_layer if calls_per_layer else None,
+        "is_chunked_prefill": (
+            bucket_name == "multi_token_forward" and calls_per_layer > 1
+        ),
         "active_experts_per_call": _numeric_stats(active_experts),
+        "routing_distributions": routing_distributions,
         "outer_phases": outer_phases,
         "backend_breakdown": backend_breakdown,
         "backend_total_ms": backend_total_ms,
@@ -370,6 +393,8 @@ def _render_bucket(label: str, bucket: dict[str, Any]) -> list[str]:
         f"| Calls per layer | {bucket['calls_per_layer']} |",
         f"| Tokens per layer | {bucket['tokens_per_layer']} |",
         f"| Routed slots per layer | {bucket['routed_slots_per_layer']} |",
+        f"| Tokens per forward | {_format_optional(bucket['tokens_per_forward'])} |",
+        f"| Chunked Prefill | {bucket['is_chunked_prefill']} |",
         f"| Active experts/call mean | {_format_optional(active['mean'])} |",
         "| Active experts/call min/max | "
         f"{_format_optional(active['min'])} / {_format_optional(active['max'])} |",
@@ -400,20 +425,94 @@ def _render_bucket(label: str, bucket: dict[str, Any]) -> list[str]:
     )
     for name, values in bucket["backend_breakdown"].items():
         lines.append(
-            f"| `{name}` | {_format_ms(values['total_ms'])} | {values['percent_of_backend']:.3f}% |"
+            f"| `{name}` | {_format_ms(values['total_ms'])} | "
+            f"{values['percent_of_backend']:.3f}% |"
+        )
+    lines.append("")
+    expert_m = bucket["routing_distributions"].get("expert_m")
+    if expert_m and expert_m["count"]:
+        lines.extend(
+            (
+                f"### {title} expert M distribution",
+                "",
+                "| Samples | Min | P25 | P50 | Mean | P75 | P95 | Max |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                f"| {expert_m['count']} | {_format_optional(expert_m['min'])} | "
+                f"{_format_optional(expert_m['p25'])} | "
+                f"{_format_optional(expert_m['p50'])} | "
+                f"{_format_optional(expert_m['mean'])} | "
+                f"{_format_optional(expert_m['p75'])} | "
+                f"{_format_optional(expert_m['p95'])} | "
+                f"{_format_optional(expert_m['max'])} |",
+                "",
+                f"Histogram: `{expert_m['histogram']}`",
+                "",
+            )
+        )
+    schedule_names = (
+        ("node_routed_slots", "Routed slots/node"),
+        ("node_active_experts", "Active experts/node"),
+        ("node_max_expert_m", "Maximum expert M/node"),
+        ("scheduler_team_size", "Team size/node"),
+        ("scheduler_active_threads", "Active workers/node"),
+        ("scheduler_waves", "Waves/node"),
+        ("node_makespan_us", "Node makespan (us)"),
+        ("node_worker_tail_us", "Node worker tail (us)"),
+    )
+    present_schedule = [
+        (name, label, bucket["routing_distributions"].get(name))
+        for name, label in schedule_names
+        if bucket["routing_distributions"].get(name, {}).get("count")
+    ]
+    if present_schedule:
+        lines.extend(
+            (
+                f"### {title} NUMA scheduler distribution",
+                "",
+                "| Metric | Samples | Min | P50 | Mean | P95 | Max |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            )
+        )
+        for _, label, values in present_schedule:
+            lines.append(
+                f"| {label} | {values['count']} | "
+                f"{_format_optional(values['min'])} | "
+                f"{_format_optional(values['p50'])} | "
+                f"{_format_optional(values['mean'])} | "
+                f"{_format_optional(values['p95'])} | "
+                f"{_format_optional(values['max'])} |"
+            )
+        lines.append("")
+    estimated = bucket.get("estimated_kernel")
+    if estimated and estimated["gemm_total_ms"]:
+        lines.extend(
+            (
+                f"### {title} derived kernel rates",
+                "",
+                "These rates are derived from model shapes and attributed GEMM time; "
+                "minimum bandwidth assumes each active expert weight is read once.",
+                "",
+                "| Metric | Value |",
+                "| --- | ---: |",
+                f"| Estimated FLOPs | {estimated['flops']:.0f} |",
+                f"| Effective GFLOP/s | {estimated['gflops']:.3f} |",
+                f"| Minimum weight bytes | {estimated['minimum_weight_bytes']:.0f} |",
+                "| Minimum weight bandwidth | "
+                f"{estimated['minimum_weight_bandwidth_gbps']:.3f} GB/s |",
+                "",
+            )
         )
     lines.extend(
         (
-            "",
             f"### {title} layer distribution",
             "",
             "| Statistic | Backend ms/call |",
             "| --- | ---: |",
-            f"| Min | {layer_stats['min']:.3f} |",
-            f"| Mean | {layer_stats['mean']:.3f} |",
-            f"| P50 | {layer_stats['p50']:.3f} |",
-            f"| P95 | {layer_stats['p95']:.3f} |",
-            f"| Max | {layer_stats['max']:.3f} |",
+            f"| Min | {_format_optional(layer_stats['min'])} |",
+            f"| Mean | {_format_optional(layer_stats['mean'])} |",
+            f"| P50 | {_format_optional(layer_stats['p50'])} |",
+            f"| P95 | {_format_optional(layer_stats['p95'])} |",
+            f"| Max | {_format_optional(layer_stats['max'])} |",
             "",
             "Slowest layers:",
             "",
@@ -433,14 +532,90 @@ def _render_bucket(label: str, bucket: dict[str, Any]) -> list[str]:
 def _numeric_stats(values: Sequence[float | int | None]) -> dict[str, float | None]:
     present = [float(value) for value in values if value is not None]
     if not present:
-        return {"min": None, "mean": None, "p50": None, "p95": None, "max": None}
+        return {
+            "min": None,
+            "mean": None,
+            "p25": None,
+            "p50": None,
+            "p75": None,
+            "p95": None,
+            "max": None,
+        }
     ordered = sorted(present)
     return {
         "min": ordered[0],
         "mean": mean(ordered),
+        "p25": _percentile(ordered, 0.25),
         "p50": median(ordered),
+        "p75": _percentile(ordered, 0.75),
         "p95": _percentile(ordered, 0.95),
         "max": ordered[-1],
+    }
+
+
+def _merge_bucket_distributions(
+    backend_buckets: Sequence[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    names = {
+        name
+        for bucket in backend_buckets
+        for name in bucket.get("distributions", {})
+    }
+    merged: dict[str, dict[str, Any]] = {}
+    for name in sorted(names):
+        histogram: dict[int, int] = {}
+        for bucket in backend_buckets:
+            distribution = bucket.get("distributions", {}).get(name, {})
+            for value, frequency in distribution.get("histogram", {}).items():
+                integer = int(value)
+                histogram[integer] = histogram.get(integer, 0) + int(frequency)
+        values = [
+            value
+            for value in sorted(histogram)
+            for _ in range(histogram[value])
+        ]
+        stats = _numeric_stats(values)
+        merged[name] = {
+            "count": len(values),
+            "sum": sum(values),
+            **stats,
+            "histogram": {str(value): histogram[value] for value in sorted(histogram)},
+        }
+    return merged
+
+
+def _estimate_kernel_rates(
+    bucket: dict[str, Any], hidden_size: int, intermediate_size: int
+) -> dict[str, float]:
+    routed_slots = sum(
+        int(distribution_value) * int(frequency)
+        for distribution_value, frequency in bucket["routing_distributions"]
+        .get("expert_m", {})
+        .get("histogram", {})
+        .items()
+    )
+    active_experts = int(
+        bucket["routing_distributions"].get("expert_m", {}).get("count", 0)
+    )
+    gemm_total_ms = sum(
+        bucket["backend_breakdown"].get(name, {}).get("total_ms", 0.0)
+        for name in ("w13_gemm", "w2_gemm")
+    )
+    flops = float(6 * routed_slots * hidden_size * intermediate_size)
+    minimum_weight_bytes = float(
+        3 * active_experts * hidden_size * intermediate_size * 4
+    )
+    seconds = gemm_total_ms / 1000
+    return {
+        "routed_slots": float(routed_slots),
+        "active_experts": float(active_experts),
+        "gemm_total_ms": gemm_total_ms,
+        "flops": flops,
+        "gflops": flops / seconds / 1e9 if seconds else 0.0,
+        "minimum_weight_bytes": minimum_weight_bytes,
+        "minimum_weight_bandwidth_gbps": (
+            minimum_weight_bytes / seconds / 1e9 if seconds else 0.0
+        ),
     }
 
 

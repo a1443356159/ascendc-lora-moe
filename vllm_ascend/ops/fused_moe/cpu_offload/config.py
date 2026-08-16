@@ -24,7 +24,12 @@ from vllm_ascend import envs
 
 TORCH_REFERENCE_BACKEND = "torch_reference"
 PACKED_NEON_BACKEND = "packed_neon"
-SUPPORTED_BACKENDS = (TORCH_REFERENCE_BACKEND, PACKED_NEON_BACKEND)
+PACKED_NUMA_BACKEND = "packed_numa"
+SUPPORTED_BACKENDS = (
+    TORCH_REFERENCE_BACKEND,
+    PACKED_NEON_BACKEND,
+    PACKED_NUMA_BACKEND,
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,7 @@ class CpuMoEOffloadConfig:
     profile_detailed: bool = False
     fp32_weights_path: str | None = None
     threads: int = 0
+    cpu_set: str | None = None
 
     @classmethod
     def from_env(cls) -> "CpuMoEOffloadConfig":
@@ -56,6 +62,7 @@ class CpuMoEOffloadConfig:
             fp32_weights_path=envs.VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH.strip()
             or None,
             threads=envs.VLLM_ASCEND_CPU_MOE_THREADS,
+            cpu_set=envs.VLLM_ASCEND_CPU_MOE_CPUSET.strip() or None,
         )
         config.validate_mvp()
         return config
@@ -81,8 +88,16 @@ class CpuMoEOffloadConfig:
             raise ValueError(
                 f"CPU MoE threads must be in [0,256], got {self.threads}"
             )
-        if self.backend == PACKED_NEON_BACKEND and self.fp32_weights_path is None:
+        if (
+            self.backend in (PACKED_NEON_BACKEND, PACKED_NUMA_BACKEND)
+            and self.fp32_weights_path is None
+        ):
             raise ValueError(
-                "CPU MoE backend='packed_neon' requires "
+                f"CPU MoE backend={self.backend!r} requires "
                 "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH"
+            )
+        if self.backend == PACKED_NUMA_BACKEND and self.cpu_set is None:
+            raise ValueError(
+                "CPU MoE backend='packed_numa' requires "
+                "VLLM_ASCEND_CPU_MOE_CPUSET"
             )

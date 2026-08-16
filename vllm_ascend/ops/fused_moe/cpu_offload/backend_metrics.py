@@ -17,9 +17,10 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 
@@ -43,6 +44,18 @@ BACKEND_TIMING_NAMES = (
     "output_cast",
     "unattributed",
     "backend_total",
+)
+
+ROUTING_DISTRIBUTION_NAMES = (
+    "expert_m",
+    "node_routed_slots",
+    "node_active_experts",
+    "node_max_expert_m",
+    "scheduler_team_size",
+    "scheduler_active_threads",
+    "scheduler_waves",
+    "node_makespan_us",
+    "node_worker_tail_us",
 )
 
 
@@ -72,6 +85,60 @@ class _Timing:
 
 
 @dataclass
+class _IntegerDistribution:
+    histogram: dict[int, int] = field(default_factory=dict)
+
+    def add_many(self, values: Sequence[int]) -> None:
+        for value in values:
+            integer = int(value)
+            if integer < 0:
+                raise ValueError("CPU MoE metric distributions must be non-negative")
+            self.histogram[integer] = self.histogram.get(integer, 0) + 1
+
+    def reset(self) -> None:
+        self.histogram.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        count = sum(self.histogram.values())
+        total = sum(value * frequency for value, frequency in self.histogram.items())
+        return {
+            "count": count,
+            "sum": total,
+            "min": min(self.histogram) if count else None,
+            "mean": total / count if count else None,
+            "p25": self._percentile(0.25),
+            "p50": self._percentile(0.50),
+            "p75": self._percentile(0.75),
+            "p95": self._percentile(0.95),
+            "max": max(self.histogram) if count else None,
+            "histogram": {
+                str(value): self.histogram[value]
+                for value in sorted(self.histogram)
+            },
+        }
+
+    def _percentile(self, fraction: float) -> float | None:
+        count = sum(self.histogram.values())
+        if not count:
+            return None
+        position = (count - 1) * fraction
+        lower_rank = math.floor(position)
+        upper_rank = math.ceil(position)
+        lower = self._value_at_rank(lower_rank)
+        upper = self._value_at_rank(upper_rank)
+        weight = position - lower_rank
+        return lower * (1 - weight) + upper * weight
+
+    def _value_at_rank(self, rank: int) -> int:
+        seen = 0
+        for value in sorted(self.histogram):
+            seen += self.histogram[value]
+            if rank < seen:
+                return value
+        raise RuntimeError("CPU MoE metric histogram rank is out of range")
+
+
+@dataclass
 class _Bucket:
     calls: int = 0
     tokens: int = 0
@@ -79,6 +146,11 @@ class _Bucket:
     active_experts_sum: int = 0
     timings: dict[str, _Timing] = field(
         default_factory=lambda: {name: _Timing() for name in BACKEND_TIMING_NAMES}
+    )
+    distributions: dict[str, _IntegerDistribution] = field(
+        default_factory=lambda: {
+            name: _IntegerDistribution() for name in ROUTING_DISTRIBUTION_NAMES
+        }
     )
 
 
@@ -105,6 +177,8 @@ class CpuMoEBackendMetrics:
         routed_slots: int,
         active_experts: int,
         timings_ms: dict[str, float],
+        expert_token_counts: Sequence[int] | None = None,
+        scheduler_observation: dict[str, Sequence[int]] | None = None,
     ) -> None:
         if not self.enabled:
             return
@@ -119,6 +193,23 @@ class CpuMoEBackendMetrics:
         bucket.active_experts_sum += active_experts
         for name in BACKEND_TIMING_NAMES:
             bucket.timings[name].add(timings_ms[name])
+        if expert_token_counts is not None:
+            active_counts = [int(value) for value in expert_token_counts if value]
+            if len(active_counts) != active_experts:
+                raise ValueError("active expert count does not match expert M samples")
+            if sum(active_counts) != routed_slots:
+                raise ValueError("routed slot count does not match expert M samples")
+            bucket.distributions["expert_m"].add_many(active_counts)
+        if scheduler_observation is not None:
+            unknown = set(scheduler_observation).difference(
+                ROUTING_DISTRIBUTION_NAMES
+            )
+            if unknown:
+                raise ValueError(
+                    f"Unknown CPU MoE scheduler metrics: {sorted(unknown)}"
+                )
+            for name, values in scheduler_observation.items():
+                bucket.distributions[name].add_many(values)
 
     def reset(self) -> None:
         for bucket in self._buckets.values():
@@ -128,6 +219,8 @@ class CpuMoEBackendMetrics:
             bucket.active_experts_sum = 0
             for timing in bucket.timings.values():
                 timing.reset()
+            for distribution in bucket.distributions.values():
+                distribution.reset()
 
     def snapshot(self) -> dict[str, Any]:
         buckets = {}
@@ -147,6 +240,10 @@ class CpuMoEBackendMetrics:
                     timing_name: timing.snapshot(bucket.calls)
                     for timing_name, timing in bucket.timings.items()
                 },
+                "distributions": {
+                    distribution_name: distribution.snapshot()
+                    for distribution_name, distribution in bucket.distributions.items()
+                },
             }
         return {
             "layer_name": self.layer_name,
@@ -160,11 +257,97 @@ def snapshot_cpu_moe_backend_metrics(model: torch.nn.Module) -> dict[str, Any]:
     layers = [collector.snapshot() for collector in collectors]
     layers.sort(key=_layer_sort_key)
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "enabled": any(collector.enabled for collector in collectors),
         "timing_names": list(BACKEND_TIMING_NAMES),
         "layers": layers,
     }
+
+
+def expert_route_counts(
+    topk_ids: torch.Tensor, num_experts: int
+) -> list[int]:
+    """Return routed slots per logical expert for a CPU routing tensor."""
+    if topk_ids.device.type != "cpu" or topk_ids.dtype != torch.int64:
+        raise ValueError("expert route metrics require CPU int64 topk_ids")
+    return [
+        int(value)
+        for value in torch.bincount(
+            topk_ids.reshape(-1), minlength=num_experts
+        ).tolist()
+    ]
+
+
+def describe_owner_numa_schedule(
+    expert_counts: Sequence[int],
+    threads_per_node: Sequence[int],
+    *,
+    prefill: bool = False,
+) -> dict[str, list[int]]:
+    """Mirror the current persistent owner-NUMA planning policy for profiling."""
+    if not threads_per_node or any(threads <= 0 for threads in threads_per_node):
+        raise ValueError("threads_per_node must contain positive values")
+    node_count = len(threads_per_node)
+    node_experts: list[list[int]] = [[] for _ in range(node_count)]
+    for expert, routes in enumerate(expert_counts):
+        if routes < 0:
+            raise ValueError("expert route counts must be non-negative")
+        if routes:
+            node_experts[expert % node_count].append(expert)
+
+    observation = {
+        "node_routed_slots": [],
+        "node_active_experts": [],
+        "node_max_expert_m": [],
+        "scheduler_team_size": [],
+        "scheduler_active_threads": [],
+        "scheduler_waves": [],
+    }
+    for node, experts in enumerate(node_experts):
+        routed_slots = sum(expert_counts[expert] for expert in experts)
+        active_experts = len(experts)
+        observation["node_routed_slots"].append(routed_slots)
+        observation["node_active_experts"].append(active_experts)
+        observation["node_max_expert_m"].append(
+            max((expert_counts[expert] for expert in experts), default=0)
+        )
+        if not experts:
+            observation["scheduler_team_size"].append(0)
+            observation["scheduler_active_threads"].append(0)
+            observation["scheduler_waves"].append(0)
+            continue
+        node_threads = int(threads_per_node[node])
+        if prefill:
+            active_threads = min(active_experts, node_threads)
+            observation["scheduler_team_size"].append(1)
+            observation["scheduler_active_threads"].append(active_threads)
+            observation["scheduler_waves"].append(
+                math.ceil(active_experts / active_threads)
+            )
+            continue
+        max_routes = max(expert_counts[expert] for expert in experts)
+        desired_threads = _desired_threads_per_expert(max_routes)
+        concurrency_limit = max(1, node_threads // active_experts)
+        team_size = min(desired_threads, concurrency_limit)
+        experts_per_wave = max(1, node_threads // team_size)
+        active_threads = min(active_experts, experts_per_wave) * team_size
+        waves = math.ceil(active_experts / experts_per_wave)
+        observation["scheduler_team_size"].append(team_size)
+        observation["scheduler_active_threads"].append(active_threads)
+        observation["scheduler_waves"].append(waves)
+    return observation
+
+
+def _desired_threads_per_expert(expert_routes: int) -> int:
+    if expert_routes <= 1:
+        return 4
+    if expert_routes <= 16:
+        return 2
+    if expert_routes <= 64:
+        return 4
+    if expert_routes <= 256:
+        return 8
+    return 16
 
 
 def reset_cpu_moe_backend_metrics(model: torch.nn.Module) -> None:
@@ -185,6 +368,16 @@ def snapshot_cpu_moe_runtime(model: torch.nn.Module) -> dict[str, Any]:
         if w13_weight is None or w2_weight is None:
             continue
         top_k = getattr(module, "top_k", None)
+        backend = getattr(method, "backend", None)
+        topology = getattr(backend, "topology", None)
+        snapshot_executor_stats = getattr(
+            backend, "snapshot_executor_stats", None
+        )
+        executor_stats = (
+            snapshot_executor_stats()
+            if callable(snapshot_executor_stats)
+            else getattr(backend, "executor_stats", None)
+        )
         layers.append(
             {
                 "layer_name": str(getattr(module, "layer_name", "unknown")),
@@ -193,8 +386,15 @@ def snapshot_cpu_moe_runtime(model: torch.nn.Module) -> dict[str, Any]:
                 "w2_shape": list(w2_weight.shape),
                 "weight_dtype": str(w13_weight.dtype),
                 "weight_device": w13_weight.device.type,
-                "backend": type(getattr(method, "backend", None)).__name__,
-                "backend_threads": getattr(getattr(method, "backend", None), "threads", None),
+                "backend": type(backend).__name__,
+                "backend_threads": getattr(backend, "threads", None),
+                "backend_topology": (
+                    topology.as_dict() if topology is not None else None
+                ),
+                "persistent_executor": bool(
+                    getattr(backend, "persistent_executor", False)
+                ),
+                "executor_stats": executor_stats,
                 "num_experts": int(w13_weight.shape[0]),
                 "expert_id_range": [0, int(w13_weight.shape[0]) - 1],
                 "hidden_size": int(w13_weight.shape[2]),

@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     BACKEND_TIMING_NAMES,
     CpuMoEBackendMetrics,
+    expert_route_counts,
 )
 
 
@@ -165,6 +166,9 @@ class TorchReferenceCpuMoEBackend:
             tokens=int(hidden_states.shape[0]),
             routed_slots=int(topk_ids.numel()),
             active_experts=int(active_expert_ids.numel()),
+            expert_token_counts=expert_route_counts(
+                topk_ids, int(w13_weight.shape[0])
+            ),
             timings_ms={name: value / 1_000_000 for name, value in timings_ns.items()},
         )
         return result

@@ -29,6 +29,7 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_OFFLOAD",
     "VLLM_ASCEND_CPU_MOE_BACKEND",
     "VLLM_ASCEND_CPU_MOE_THREADS",
+    "VLLM_ASCEND_CPU_MOE_CPUSET",
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
     "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
@@ -163,6 +164,32 @@ def test_packed_backend_requires_fp32_sidecar(monkeypatch: pytest.MonkeyPatch):
 
     with pytest.raises(ValueError, match="requires VLLM_ASCEND_CPU_MOE_FP32"):
         CpuMoEOffloadConfig.from_env()
+
+
+def test_enabled_config_accepts_numa_backend_with_explicit_cpu_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_numa")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(tmp_path))
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_CPUSET", "0-23,48-71")
+
+    config = CpuMoEOffloadConfig.from_env()
+
+    assert config.backend == "packed_numa"
+    assert config.cpu_set == "0-23,48-71"
+
+
+def test_numa_backend_requires_explicit_cpu_set(tmp_path):
+    config = CpuMoEOffloadConfig(
+        enabled=True,
+        backend="packed_numa",
+        fp32_weights_path=str(tmp_path),
+    )
+
+    with pytest.raises(ValueError, match="requires VLLM_ASCEND_CPU_MOE_CPUSET"):
+        config.validate_mvp()
 
 
 @pytest.mark.parametrize("threads", [-1, 257])

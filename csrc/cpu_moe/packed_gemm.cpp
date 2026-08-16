@@ -775,4 +775,55 @@ void GemmSerial(const float* input, const float* packed_weight, float* output,
   ComputeThread(workspace, packed_weight, output, m, n, k, blocking, 0, 1);
 }
 
+void PackInputThread(const float* input, float* packed_input, int m, int k,
+                     int thread_id, int thread_count,
+                     const GemmConfig& config) {
+  if (input == nullptr || packed_input == nullptr) {
+    throw std::invalid_argument(
+        "Threaded input packing received a null pointer");
+  }
+  ValidateConfig(m, kOutputBlock, k, config);
+  if (thread_id < 0 || thread_count <= 0 || thread_id >= thread_count) {
+    throw std::invalid_argument("Invalid cooperative packing thread index");
+  }
+  const Blocking blocking = SelectBlocking(m, k, config);
+  const int m_blocks = (m + blocking.mc - 1) / blocking.mc;
+  const int k_blocks = (k + blocking.kc - 1) / blocking.kc;
+  const int tasks = m_blocks * k_blocks;
+  for (int task = thread_id; task < tasks; task += thread_count) {
+    PackInputBlock(input, packed_input, m, k, blocking, task / k_blocks,
+                   task % k_blocks);
+  }
+}
+
+void GemvThread(const float* input, const float* packed_weight, float* output,
+                int n, int k, int thread_id, int thread_count,
+                const GemmConfig& config) {
+  if (input == nullptr || packed_weight == nullptr || output == nullptr) {
+    throw std::invalid_argument("Threaded GEMV received a null pointer");
+  }
+  ValidateConfig(1, n, k, config);
+  if (thread_id < 0 || thread_count <= 0 || thread_id >= thread_count) {
+    throw std::invalid_argument("Invalid cooperative GEMV thread index");
+  }
+  ComputeGemvThread(input, packed_weight, output, n, k, thread_id,
+                    thread_count);
+}
+
+void PackedGemmThread(const float* packed_input, const float* packed_weight,
+                      float* output, int m, int n, int k, int thread_id,
+                      int thread_count, const GemmConfig& config) {
+  if (packed_input == nullptr || packed_weight == nullptr || output == nullptr) {
+    throw std::invalid_argument(
+        "Threaded packed GEMM received a null pointer");
+  }
+  ValidateConfig(m, n, k, config);
+  if (thread_id < 0 || thread_count <= 0 || thread_id >= thread_count) {
+    throw std::invalid_argument("Invalid cooperative GEMM thread index");
+  }
+  const Blocking blocking = SelectBlocking(m, k, config);
+  ComputeThread(packed_input, packed_weight, output, m, n, k, blocking,
+                thread_id, thread_count);
+}
+
 }  // namespace qwen3_moe_gemm

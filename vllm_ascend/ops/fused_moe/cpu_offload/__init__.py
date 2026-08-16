@@ -20,9 +20,16 @@
 from vllm_ascend.ops.fused_moe.cpu_offload.backend import CpuMoEBackend
 from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.factory import create_cpu_moe_backend
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
+    PackedNumaCpuMoEBackend,
+)
+from vllm_ascend.ops.fused_moe.cpu_offload.packed_backend import (
+    PackedNeonCpuMoEBackend,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
-from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import TorchReferenceCpuMoEBackend
-from vllm_ascend.ops.fused_moe.cpu_offload.packed_backend import PackedNeonCpuMoEBackend
+from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import (
+    TorchReferenceCpuMoEBackend,
+)
 
 __all__ = [
     "CpuMoEBackend",
@@ -30,5 +37,6 @@ __all__ = [
     "ExpertPlacement",
     "TorchReferenceCpuMoEBackend",
     "PackedNeonCpuMoEBackend",
+    "PackedNumaCpuMoEBackend",
     "create_cpu_moe_backend",
 ]

@@ -54,4 +54,17 @@ void GemmSerial(const float* input, const float* packed_weight, float* output,
                 float* workspace, std::size_t workspace_elements, int m,
                 int n, int k, const GemmConfig& config = {});
 
+// Thread-level entries for a caller-owned parallel region. Every member of a
+// cooperative team calls these with a unique thread_id in [0, thread_count).
+// Synchronization between packing and compute remains the caller's job.
+void PackInputThread(const float* input, float* packed_input, int m, int k,
+                     int thread_id, int thread_count,
+                     const GemmConfig& config = {});
+void GemvThread(const float* input, const float* packed_weight, float* output,
+                int n, int k, int thread_id, int thread_count,
+                const GemmConfig& config = {});
+void PackedGemmThread(const float* packed_input, const float* packed_weight,
+                      float* output, int m, int n, int k, int thread_id,
+                      int thread_count, const GemmConfig& config = {});
+
 }  // namespace qwen3_moe_gemm

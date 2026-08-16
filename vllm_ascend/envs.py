@@ -127,6 +127,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # 0..256; 0 resolves to the process CPU affinity count. Default: 0.
     # Non-sensitive and consulted only during CPU MoE backend construction.
     "VLLM_ASCEND_CPU_MOE_THREADS": lambda: int(os.getenv("VLLM_ASCEND_CPU_MOE_THREADS", "0")),
+    # Explicit Linux CPU-list assigned to the packed_numa backend, for example
+    # "0-143,168-191". Empty disables NUMA scheduling. Default: empty.
+    # Non-sensitive and read once during CPU MoE backend construction.
+    "VLLM_ASCEND_CPU_MOE_CPUSET": lambda: os.getenv(
+        "VLLM_ASCEND_CPU_MOE_CPUSET", ""
+    ),
     # Number of routed experts kept resident on NPU. The MVP supports only 0.
     # The default is 0, and the value is not sensitive.
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS": lambda: int(

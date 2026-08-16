@@ -179,3 +179,41 @@ def test_repeated_profile_summary_compares_independent_runs():
 def test_repeated_profile_summary_requires_a_run():
     with pytest.raises(ValueError, match="at least one run"):
         COMMON.build_repeated_profile_summary([])
+
+
+def test_prefill_only_profile_renders_empty_decode_bucket():
+    phase = _phase_snapshot()
+    backend = _backend_snapshot()
+    for layer in phase["layers"]:
+        bucket = layer["buckets"]["single_token_forward"]
+        bucket["calls"] = 0
+        bucket["tokens"] = 0
+        bucket["active_experts_mean"] = None
+        for timing in bucket["timing"].values():
+            timing["total_ms"] = 0.0
+    for layer in backend["layers"]:
+        bucket = layer["buckets"]["single_token_forward"]
+        bucket["calls"] = 0
+        bucket["tokens"] = 0
+        bucket["routed_slots"] = 0
+        bucket["active_experts_mean"] = None
+        for timing in bucket["timing"].values():
+            timing["total_ms"] = 0.0
+            timing["mean_ms"] = None
+    request = {
+        "input_tokens": 128,
+        "output_tokens": 1,
+        "wall_seconds": 0.5,
+        "ttft_seconds": 0.5,
+        "mean_itl_seconds": None,
+        "decode_tokens_per_second": None,
+    }
+    summary = COMMON.build_profile_summary(
+        request, phase, backend, {"cpu_affinity": [], "expert_tensors": {}}
+    )
+    comparison = COMMON.build_repeated_profile_summary([summary])
+
+    assert summary["buckets"]["decode"]["calls_per_layer"] == 0
+    assert summary["buckets"]["decode"]["backend_ms_per_step"] is None
+    assert "Decode" in COMMON.render_profile_markdown(summary)
+    assert "n/a" in COMMON.render_repeated_profile_markdown(comparison)

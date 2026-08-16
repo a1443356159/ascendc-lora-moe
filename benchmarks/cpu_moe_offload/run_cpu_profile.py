@@ -49,17 +49,35 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-num-batched-tokens", type=int, default=128)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--warmup-runs",
+        type=int,
+        default=0,
+        help="Unmeasured requests to execute before resetting metrics.",
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
         "--cpu-backend",
-        choices=("torch_reference", "packed_neon"),
+        choices=("torch_reference", "packed_neon", "packed_numa"),
         default="torch_reference",
     )
     parser.add_argument("--cpu-threads", type=int, default=20)
     parser.add_argument(
+        "--cpu-cpuset",
+        help=(
+            "Explicit Linux CPU list for packed_numa, for example "
+            "0-143,168-191"
+        ),
+    )
+    parser.add_argument(
         "--output-root",
         type=Path,
         default=Path("/workspace/lyt/results/cpu-moe-profile"),
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="Write to this exact directory instead of a timestamped child.",
     )
     parser.add_argument("--print-plan", action="store_true")
     return parser.parse_args()
@@ -72,8 +90,12 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("max-num-batched-tokens must be positive")
     if args.repeats <= 0:
         raise ValueError("repeats must be positive")
+    if args.warmup_runs < 0:
+        raise ValueError("warmup-runs must be non-negative")
     if args.cpu_threads < 0 or args.cpu_threads > 256:
         raise ValueError("cpu-threads must be in [0,256]")
+    if args.cpu_backend == "packed_numa" and not args.cpu_cpuset:
+        raise ValueError("packed_numa requires --cpu-cpuset")
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
 
@@ -86,6 +108,10 @@ def configure_environment(args: argparse.Namespace) -> None:
     os.environ["VLLM_ASCEND_CPU_MOE_OFFLOAD"] = "1"
     os.environ["VLLM_ASCEND_CPU_MOE_BACKEND"] = args.cpu_backend
     os.environ["VLLM_ASCEND_CPU_MOE_THREADS"] = str(args.cpu_threads)
+    if args.cpu_cpuset:
+        os.environ["VLLM_ASCEND_CPU_MOE_CPUSET"] = args.cpu_cpuset
+    else:
+        os.environ.pop("VLLM_ASCEND_CPU_MOE_CPUSET", None)
     os.environ["VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS"] = "0"
     os.environ["VLLM_ASCEND_CPU_MOE_LOG_TIMINGS"] = "0"
     os.environ["VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS"] = "1"
@@ -99,12 +125,14 @@ def print_plan(args: argparse.Namespace) -> None:
             {
                 "workload": "p0",
                 "requests": args.repeats,
+                "warmup_requests": args.warmup_runs,
                 "input_tokens": args.input_tokens,
                 "output_tokens": args.output_tokens,
                 "tensor_parallel_size": 1,
                 "expert_parallel": False,
                 "cpu_backend": args.cpu_backend,
                 "cpu_threads": args.cpu_threads,
+                "cpu_cpuset": args.cpu_cpuset,
                 "resident_npu_experts": 0,
                 "routing_histogram": False,
                 "detailed_backend_timing": True,
@@ -116,6 +144,9 @@ def print_plan(args: argparse.Namespace) -> None:
 
 
 def make_output_dir(args: argparse.Namespace) -> Path:
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        return args.output_dir
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = args.output_root / (
         f"{timestamp}-p0-in{args.input_tokens}-out{args.output_tokens}-r{args.repeats}"
@@ -159,6 +190,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_ASCEND_CPU_MOE_OFFLOAD",
         "VLLM_ASCEND_CPU_MOE_BACKEND",
         "VLLM_ASCEND_CPU_MOE_THREADS",
+        "VLLM_ASCEND_CPU_MOE_CPUSET",
         "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
         "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
@@ -192,31 +224,11 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def main() -> int:
-    """Load once, execute repeated deterministic requests, and write reports."""
-    args = parse_args()
-    validate_args(args)
-    configure_environment(args)
-    if args.print_plan:
-        print_plan(args)
-        return 0
+def create_llm(args: argparse.Namespace):
+    """Create one engine that can be reused by one or more profile workloads."""
+    from vllm import LLM
 
-    output_dir = make_output_dir(args)
-    write_json(output_dir / "environment.json", environment_snapshot(args))
-    print(f"Results: {output_dir}", flush=True)
-
-    from vllm import LLM, SamplingParams
-    from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
-        reset_cpu_moe_backend_metrics,
-        snapshot_cpu_moe_backend_metrics,
-        snapshot_cpu_moe_runtime,
-    )
-    from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import (
-        reset_cpu_moe_phase_metrics,
-        snapshot_cpu_moe_phase_metrics,
-    )
-
-    llm = LLM(
+    return LLM(
         model=args.model,
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
@@ -232,19 +244,70 @@ def main() -> int:
         disable_log_stats=False,
         language_model_only=True,
     )
+
+
+def build_profile_workload(
+    llm,
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    seed: int,
+):
+    """Build an exact-token deterministic request and its sampling config."""
+    from vllm import SamplingParams
+
     tokenizer = llm.get_tokenizer()
     seed_token_ids = tokenizer.encode(PROFILE_SEED_TEXT, add_special_tokens=False)
     prompt_token_ids = build_repeated_token_prompt(
         seed_token_ids,
-        args.input_tokens,
+        input_tokens,
         tokenizer.bos_token_id,
     )
     sampling_params = SamplingParams(
         temperature=0.0,
-        max_tokens=args.output_tokens,
+        max_tokens=output_tokens,
         ignore_eos=True,
+        seed=seed,
+    )
+    return prompt_token_ids, sampling_params
+
+
+def run_profile_workload(
+    llm,
+    *,
+    args: argparse.Namespace,
+    input_tokens: int,
+    output_tokens: int,
+    output_dir: Path,
+    workload: str = "p0",
+) -> dict[str, Any]:
+    """Execute warmup and measured requests without rebuilding the engine."""
+    from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
+        reset_cpu_moe_backend_metrics,
+        snapshot_cpu_moe_backend_metrics,
+        snapshot_cpu_moe_runtime,
+    )
+    from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import (
+        reset_cpu_moe_phase_metrics,
+        snapshot_cpu_moe_phase_metrics,
+    )
+
+    prompt_token_ids, sampling_params = build_profile_workload(
+        llm,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
         seed=args.seed,
     )
+    for warmup_index in range(1, args.warmup_runs + 1):
+        print(
+            f"Warmup {warmup_index}/{args.warmup_runs}: metrics are not recorded",
+            flush=True,
+        )
+        llm.generate(
+            {"prompt_token_ids": prompt_token_ids},
+            sampling_params=sampling_params,
+            use_tqdm=False,
+        )
 
     profiles = []
     summaries = []
@@ -269,12 +332,15 @@ def main() -> int:
         )
         request = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-            "workload": "p0",
+            "workload": workload,
             "run_index": run_index,
             "input_tokens": len(request_output.prompt_token_ids or ()),
             "output_tokens": len(completion.token_ids),
             "finish_reason": completion.finish_reason,
             "output_text": completion.text,
+            "max_num_batched_tokens": args.max_num_batched_tokens,
+            "enable_chunked_prefill": True,
+            "warmup_runs": args.warmup_runs,
             **latency,
         }
 
@@ -294,7 +360,7 @@ def main() -> int:
             request, phase_metrics, backend_metrics, runtime
         )
         profile = {
-            "schema_version": 1,
+            "schema_version": 2,
             "request": request,
             "runtime": runtime,
             "phase_metrics": phase_metrics,
@@ -324,13 +390,42 @@ def main() -> int:
     write_json(
         output_dir / "cpu_profile.json",
         {
-            "schema_version": 2,
+            "schema_version": 3,
             "comparison": comparison,
             "runs": profiles,
         },
     )
     (output_dir / "cpu_profile_summary.md").write_text(
         render_repeated_profile_markdown(comparison), encoding="utf-8"
+    )
+    return {
+        "comparison": comparison,
+        "profiles": profiles,
+        "summaries": summaries,
+        "requests": requests,
+    }
+
+
+def main() -> int:
+    """Load once, execute repeated deterministic requests, and write reports."""
+    args = parse_args()
+    validate_args(args)
+    configure_environment(args)
+    if args.print_plan:
+        print_plan(args)
+        return 0
+
+    output_dir = make_output_dir(args)
+    write_json(output_dir / "environment.json", environment_snapshot(args))
+    print(f"Results: {output_dir}", flush=True)
+
+    llm = create_llm(args)
+    run_profile_workload(
+        llm,
+        args=args,
+        input_tokens=args.input_tokens,
+        output_tokens=args.output_tokens,
+        output_dir=output_dir,
     )
     print(f"Completed: {output_dir / 'cpu_profile_summary.md'}", flush=True)
     return 0
