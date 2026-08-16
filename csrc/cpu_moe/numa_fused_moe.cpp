@@ -21,6 +21,7 @@
 #include <memory>
 #include <numeric>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace vllm_ascend::cpu_moe {
@@ -36,6 +37,7 @@ constexpr int kSmallMThreads = 2;
 constexpr int kMediumMThreads = 4;
 constexpr int kLargeMThreads = 8;
 constexpr int kVeryLargeMThreads = 16;
+constexpr int kProjectionTaskColumns = 96;
 
 struct NodeExecutionPlan {
   std::vector<int> experts;
@@ -43,10 +45,16 @@ struct NodeExecutionPlan {
   int experts_per_wave = 0;
   int active_threads = 0;
   bool dynamic_queue = false;
+  int w13_projection_shards = 0;
+  int w2_projection_shards = 0;
+  int task_rounds = 0;
 
   int WaveCount() const {
     if (experts.empty()) {
       return 0;
+    }
+    if (dynamic_queue) {
+      return task_rounds;
     }
     return (static_cast<int>(experts.size()) + experts_per_wave - 1) /
            experts_per_wave;
@@ -144,10 +152,30 @@ int DesiredThreadsPerExpert(int expert_routes) {
   return kVeryLargeMThreads;
 }
 
+int ProjectionShardCount(int width, int node_threads) {
+  const int desired =
+      (width + kProjectionTaskColumns - 1) / kProjectionTaskColumns;
+  return std::max(1, std::min(node_threads, desired));
+}
+
+std::pair<int, int> ProjectionRange(int width, int shard, int shards) {
+  TORCH_CHECK(width > 0 && width % qwen3_moe_gemm::kOutputBlock == 0,
+              "projection width must be positive and divisible by four");
+  TORCH_CHECK(shard >= 0 && shard < shards,
+              "projection shard index is out of range");
+  const int blocks = width / qwen3_moe_gemm::kOutputBlock;
+  const int begin_block = static_cast<int>(
+      (static_cast<int64_t>(blocks) * shard) / shards);
+  const int end_block = static_cast<int>(
+      (static_cast<int64_t>(blocks) * (shard + 1)) / shards);
+  return {begin_block * qwen3_moe_gemm::kOutputBlock,
+          end_block * qwen3_moe_gemm::kOutputBlock};
+}
+
 std::vector<NodeExecutionPlan> BuildExecutionPlans(
     const std::vector<std::vector<int>>& node_experts,
     const std::vector<int>& counts, const NumaThreadTopology& topology,
-    bool prefill) {
+    bool prefill, int hidden, int intermediate) {
   std::vector<NodeExecutionPlan> plans(topology.NodeCount());
   for (int node = 0; node < topology.NodeCount(); ++node) {
     NodeExecutionPlan& plan = plans[node];
@@ -165,10 +193,21 @@ std::vector<NodeExecutionPlan> BuildExecutionPlans(
                          return counts[lhs] > counts[rhs];
                        });
       plan.dynamic_queue = true;
-      plan.team_size = 1;
-      plan.active_threads = std::min(
-          node_threads, static_cast<int>(plan.experts.size()));
+      plan.w13_projection_shards =
+          ProjectionShardCount(intermediate, node_threads);
+      plan.w2_projection_shards =
+          ProjectionShardCount(hidden, node_threads);
+      plan.team_size = std::max(plan.w13_projection_shards,
+                                plan.w2_projection_shards);
+      const int expert_count = static_cast<int>(plan.experts.size());
+      const int w13_tasks =
+          expert_count * 2 * plan.w13_projection_shards;
+      const int w2_tasks = expert_count * plan.w2_projection_shards;
+      const int max_tasks = std::max(w13_tasks, w2_tasks);
+      plan.active_threads = std::min(node_threads, max_tasks);
       plan.experts_per_wave = plan.active_threads;
+      plan.task_rounds =
+          (max_tasks + plan.active_threads - 1) / plan.active_threads;
       continue;
     }
     int max_routes = 0;
@@ -273,6 +312,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
               "CPU MoE dimensions must be positive");
   TORCH_CHECK(gate_up64 % 2 == 0, "W13 output dimension must be even");
   const int64_t intermediate64 = gate_up64 / 2;
+  TORCH_CHECK(intermediate64 % qwen3_moe_gemm::kOutputBlock == 0,
+              "W13 gate/up projection width must be divisible by four");
   TORCH_CHECK(tokens64 <= INT32_MAX / topk64,
               "routed slot count exceeds the kernel range");
   TORCH_CHECK(packed_w13.size(2) == hidden64,
@@ -335,12 +376,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
     sorted_slots[position] = slot;
     slot_to_sorted[slot] = position;
   }
-  const std::vector<NodeExecutionPlan> plans =
-      BuildExecutionPlans(node_experts, counts, topology, tokens > 1);
+  const bool prefill = tokens > 1;
+  const std::vector<NodeExecutionPlan> plans = BuildExecutionPlans(
+      node_experts, counts, topology, prefill, hidden, intermediate);
   std::vector<int> active_threads_per_node(topology.NodeCount(), 0);
+  std::vector<int> active_thread_offsets(topology.NodeCount() + 1, 0);
   for (int node = 0; node < topology.NodeCount(); ++node) {
     active_threads_per_node[node] = plans[node].active_threads;
+    active_thread_offsets[node + 1] =
+        active_thread_offsets[node] + plans[node].active_threads;
   }
+  const int active_worker_count = active_thread_offsets.back();
   const int64_t dispatch_ns = NowNs() - dispatch_started;
 
   const int64_t gather_started = NowNs();
@@ -381,10 +427,22 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
   auto expert_barriers = std::make_unique<TeamBarrier[]>(experts);
   auto node_barriers =
       std::make_unique<TeamBarrier[]>(topology.NodeCount());
-  auto next_experts =
+  auto next_pack_w13 =
+      std::make_unique<std::atomic<int>[]>(topology.NodeCount());
+  auto next_w13 =
+      std::make_unique<std::atomic<int>[]>(topology.NodeCount());
+  auto next_activation =
+      std::make_unique<std::atomic<int>[]>(topology.NodeCount());
+  auto next_pack_w2 =
+      std::make_unique<std::atomic<int>[]>(topology.NodeCount());
+  auto next_w2 =
       std::make_unique<std::atomic<int>[]>(topology.NodeCount());
   for (int node = 0; node < topology.NodeCount(); ++node) {
-    next_experts[node].store(0, std::memory_order_relaxed);
+    next_pack_w13[node].store(0, std::memory_order_relaxed);
+    next_w13[node].store(0, std::memory_order_relaxed);
+    next_activation[node].store(0, std::memory_order_relaxed);
+    next_pack_w2[node].store(0, std::memory_order_relaxed);
+    next_w2[node].store(0, std::memory_order_relaxed);
   }
   const std::size_t duration_elements =
       collect_metrics
@@ -395,6 +453,39 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
   std::vector<int64_t> w2_durations(duration_elements, 0);
   std::vector<int64_t> worker_durations(
       collect_metrics ? topology.ThreadCount() : 0, 0);
+  std::vector<int64_t> prefill_w13_node_durations(
+      collect_metrics ? topology.NodeCount() : 0, 0);
+  std::vector<int64_t> prefill_activation_node_durations(
+      collect_metrics ? topology.NodeCount() : 0, 0);
+  std::vector<int64_t> prefill_w2_node_durations(
+      collect_metrics ? topology.NodeCount() : 0, 0);
+
+  float* float_output = hidden_states.scalar_type() == at::kFloat
+                            ? output.data_ptr<float>()
+                            : nullptr;
+  c10::BFloat16* bf16_output =
+      hidden_states.scalar_type() == at::kBFloat16
+          ? output.data_ptr<c10::BFloat16>()
+          : nullptr;
+  const float* routing_weights = topk_weights.data_ptr<float>();
+  auto reduce_token = [&](int token) {
+    for (int column = 0; column < hidden; ++column) {
+      float sum = 0.0F;
+      for (int slot_in_token = 0; slot_in_token < topk; ++slot_in_token) {
+        const int slot = token * topk + slot_in_token;
+        const int position = slot_to_sorted[slot];
+        sum += expert_output_ptr[static_cast<std::size_t>(position) * hidden +
+                                 column] *
+               routing_weights[slot];
+      }
+      const int output_index = token * hidden + column;
+      if (float_output != nullptr) {
+        float_output[output_index] = sum;
+      } else {
+        bf16_output[output_index] = c10::BFloat16(sum);
+      }
+    }
+  };
 
   auto run_expert = [&](int expert, int team_rank, int team_size,
                         int thread) {
@@ -451,6 +542,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
     }
   };
 
+  TeamBarrier active_worker_barrier;
+  int64_t reduction_started = 0;
+  int64_t reduction_ns = 0;
   const int64_t experts_started = NowNs();
   executor.Run(active_threads_per_node, [&](int thread) {
     const int64_t worker_started = collect_metrics ? NowNs() : 0;
@@ -458,13 +552,166 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
     const int local_rank = topology.thread_local_ranks[thread];
     const NodeExecutionPlan& plan = plans[node];
     if (plan.dynamic_queue) {
-      while (true) {
-        const int expert_index =
-            next_experts[node].fetch_add(1, std::memory_order_relaxed);
-        if (expert_index >= static_cast<int>(plan.experts.size())) {
-          break;
+      auto run_phase = [&](std::atomic<int>& next_task, int task_count,
+                           auto&& task, int64_t* node_duration,
+                           bool accumulate_duration) {
+        int64_t phase_started = 0;
+        if (node_duration != nullptr) {
+          phase_started = NowNs();
         }
-        run_expert(plan.experts[expert_index], 0, 1, thread);
+        node_barriers[node].Wait(plan.active_threads);
+        while (true) {
+          const int task_index =
+              next_task.fetch_add(1, std::memory_order_relaxed);
+          if (task_index >= task_count) {
+            break;
+          }
+          task(task_index);
+        }
+        node_barriers[node].Wait(plan.active_threads);
+        if (node_duration != nullptr) {
+          const int64_t elapsed = NowNs() - phase_started;
+          if (accumulate_duration) {
+            *node_duration += elapsed;
+          } else {
+            *node_duration = elapsed;
+          }
+        }
+      };
+
+      qwen3_moe_gemm::GemmConfig task_config;
+      task_config.threads = 1;
+      const int expert_count = static_cast<int>(plan.experts.size());
+      int64_t* w13_node_duration =
+          collect_metrics && local_rank == 0
+              ? &prefill_w13_node_durations[node]
+              : nullptr;
+      int64_t* activation_node_duration =
+          collect_metrics && local_rank == 0
+              ? &prefill_activation_node_durations[node]
+              : nullptr;
+      int64_t* w2_node_duration =
+          collect_metrics && local_rank == 0
+              ? &prefill_w2_node_durations[node]
+              : nullptr;
+
+      const int w13_shards = plan.w13_projection_shards;
+      run_phase(
+          next_pack_w13[node], expert_count * w13_shards,
+          [&](int task_index) {
+            const int expert_index = task_index / w13_shards;
+            const int shard = task_index % w13_shards;
+            const int expert = plan.experts[expert_index];
+            const int begin = offsets[expert];
+            qwen3_moe_gemm::PackInputThread(
+                input_ptr + static_cast<std::size_t>(begin) * hidden,
+                workspace_ptr +
+                    static_cast<std::size_t>(begin) * workspace_width,
+                counts[expert], hidden, shard, w13_shards, task_config);
+          },
+          w13_node_duration, false);
+      run_phase(
+          next_w13[node], expert_count * 2 * w13_shards,
+          [&](int task_index) {
+            const int tasks_per_expert = 2 * w13_shards;
+            const int expert_index = task_index / tasks_per_expert;
+            const int projection_task = task_index % tasks_per_expert;
+            const int projection = projection_task / w13_shards;
+            const int shard = projection_task % w13_shards;
+            const int expert = plan.experts[expert_index];
+            const int begin = offsets[expert];
+            auto [range_begin, range_end] =
+                ProjectionRange(intermediate, shard, w13_shards);
+            range_begin += projection * intermediate;
+            range_end += projection * intermediate;
+            qwen3_moe_gemm::PackedGemmOutputRange(
+                workspace_ptr +
+                    static_cast<std::size_t>(begin) * workspace_width,
+                packed_w13_ptr +
+                    static_cast<std::size_t>(expert) * w13_expert_stride,
+                gate_up_ptr + static_cast<std::size_t>(begin) * gate_up,
+                counts[expert], gate_up, hidden, range_begin, range_end,
+                task_config);
+          },
+          w13_node_duration, true);
+      run_phase(
+          next_activation[node], expert_count * w13_shards,
+          [&](int task_index) {
+            const int expert_index = task_index / w13_shards;
+            const int shard = task_index % w13_shards;
+            const int expert = plan.experts[expert_index];
+            const int begin = offsets[expert];
+            const int expert_routes = counts[expert];
+            const auto [range_begin, range_end] =
+                ProjectionRange(intermediate, shard, w13_shards);
+            for (int row_offset = 0; row_offset < expert_routes;
+                 ++row_offset) {
+              const int row = begin + row_offset;
+              const float* gate_up_row =
+                  gate_up_ptr + static_cast<std::size_t>(row) * gate_up;
+              float* intermediate_row =
+                  intermediate_ptr +
+                  static_cast<std::size_t>(row) * intermediate;
+              for (int column = range_begin; column < range_end; ++column) {
+                const float gate = gate_up_row[column];
+                const float up = gate_up_row[intermediate + column];
+                intermediate_row[column] =
+                    gate / (1.0F + std::exp(-gate)) * up;
+              }
+            }
+          },
+          activation_node_duration, false);
+
+      const int w2_shards = plan.w2_projection_shards;
+      run_phase(
+          next_pack_w2[node], expert_count * w2_shards,
+          [&](int task_index) {
+            const int expert_index = task_index / w2_shards;
+            const int shard = task_index % w2_shards;
+            const int expert = plan.experts[expert_index];
+            const int begin = offsets[expert];
+            qwen3_moe_gemm::PackInputThread(
+                intermediate_ptr +
+                    static_cast<std::size_t>(begin) * intermediate,
+                workspace_ptr +
+                    static_cast<std::size_t>(begin) * workspace_width,
+                counts[expert], intermediate, shard, w2_shards, task_config);
+          },
+          w2_node_duration, false);
+      run_phase(
+          next_w2[node], expert_count * w2_shards,
+          [&](int task_index) {
+            const int expert_index = task_index / w2_shards;
+            const int shard = task_index % w2_shards;
+            const int expert = plan.experts[expert_index];
+            const int begin = offsets[expert];
+            const auto [range_begin, range_end] =
+                ProjectionRange(hidden, shard, w2_shards);
+            qwen3_moe_gemm::PackedGemmOutputRange(
+                workspace_ptr +
+                    static_cast<std::size_t>(begin) * workspace_width,
+                packed_w2_ptr +
+                    static_cast<std::size_t>(expert) * w2_expert_stride,
+                expert_output_ptr +
+                    static_cast<std::size_t>(begin) * hidden,
+                counts[expert], hidden, intermediate, range_begin, range_end,
+                task_config);
+          },
+          w2_node_duration, true);
+
+      const int active_rank = active_thread_offsets[node] + local_rank;
+      active_worker_barrier.Wait(active_worker_count);
+      if (active_rank == 0) {
+        reduction_started = NowNs();
+      }
+      active_worker_barrier.Wait(active_worker_count);
+      for (int token = active_rank; token < tokens;
+           token += active_worker_count) {
+        reduce_token(token);
+      }
+      active_worker_barrier.Wait(active_worker_count);
+      if (active_rank == 0) {
+        reduction_ns = NowNs() - reduction_started;
       }
     } else {
       for (int wave = 0; wave < plan.WaveCount(); ++wave) {
@@ -483,36 +730,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
       worker_durations[thread] = NowNs() - worker_started;
     }
   });
-  const int64_t expert_wall_ns = NowNs() - experts_started;
+  const int64_t executor_wall_ns = NowNs() - experts_started;
+  const int64_t expert_wall_ns =
+      prefill ? std::max<int64_t>(0, executor_wall_ns - reduction_ns)
+              : executor_wall_ns;
 
-  const int64_t reduction_started = NowNs();
-  float* float_output = hidden_states.scalar_type() == at::kFloat
-                            ? output.data_ptr<float>()
-                            : nullptr;
-  c10::BFloat16* bf16_output =
-      hidden_states.scalar_type() == at::kBFloat16
-          ? output.data_ptr<c10::BFloat16>()
-          : nullptr;
-  const float* routing_weights = topk_weights.data_ptr<float>();
-  for (int token = 0; token < tokens; ++token) {
-    for (int column = 0; column < hidden; ++column) {
-      float sum = 0.0F;
-      for (int slot_in_token = 0; slot_in_token < topk; ++slot_in_token) {
-        const int slot = token * topk + slot_in_token;
-        const int position = slot_to_sorted[slot];
-        sum += expert_output_ptr[static_cast<std::size_t>(position) * hidden +
-                                 column] *
-               routing_weights[slot];
-      }
-      const int output_index = token * hidden + column;
-      if (float_output != nullptr) {
-        float_output[output_index] = sum;
-      } else {
-        bf16_output[output_index] = c10::BFloat16(sum);
-      }
+  if (!prefill) {
+    reduction_started = NowNs();
+    for (int token = 0; token < tokens; ++token) {
+      reduce_token(token);
     }
+    reduction_ns = NowNs() - reduction_started;
   }
-  const int64_t reduction_ns = NowNs() - reduction_started;
 
   const int64_t total_ns = NowNs() - total_started;
   const int64_t attributed_wall_ns = validation_ns + output_init_ns +
@@ -522,16 +751,26 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedPersistentNumaFusedMoE(
   int64_t activation_work_ns = 0;
   int64_t w2_work_ns = 0;
   if (collect_metrics) {
-    for (int expert = 0; expert < experts; ++expert) {
-      if (counts[expert] == 0) {
-        continue;
+    if (prefill) {
+      w13_work_ns = *std::max_element(prefill_w13_node_durations.begin(),
+                                      prefill_w13_node_durations.end());
+      activation_work_ns =
+          *std::max_element(prefill_activation_node_durations.begin(),
+                            prefill_activation_node_durations.end());
+      w2_work_ns = *std::max_element(prefill_w2_node_durations.begin(),
+                                     prefill_w2_node_durations.end());
+    } else {
+      for (int expert = 0; expert < experts; ++expert) {
+        if (counts[expert] == 0) {
+          continue;
+        }
+        w13_work_ns += MaxExpertThreadDuration(
+            w13_durations, expert, topology.ThreadCount());
+        activation_work_ns += MaxExpertThreadDuration(
+            activation_durations, expert, topology.ThreadCount());
+        w2_work_ns += MaxExpertThreadDuration(
+            w2_durations, expert, topology.ThreadCount());
       }
-      w13_work_ns += MaxExpertThreadDuration(
-          w13_durations, expert, topology.ThreadCount());
-      activation_work_ns += MaxExpertThreadDuration(
-          activation_durations, expert, topology.ThreadCount());
-      w2_work_ns += MaxExpertThreadDuration(
-          w2_durations, expert, topology.ThreadCount());
     }
   }
   const int64_t expert_work_ns =
@@ -569,7 +808,7 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
       "cpu_moe_init_persistent_numa_executor(Tensor anchor, int[] cpu_ids, "
       "int[] node_offsets) -> Tensor");
   ops.def(
-      "cpu_moe_packed_forward_numa_persistent(Tensor hidden_states, "
+      "cpu_moe_packed_forward_numa_phased(Tensor hidden_states, "
       "Tensor topk_ids, Tensor topk_weights, Tensor packed_w13, "
       "Tensor packed_w2, int[] cpu_ids, int[] node_offsets, "
       "bool collect_metrics=False) -> (Tensor, Tensor, Tensor)");
@@ -578,6 +817,6 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
 TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
   ops.impl("cpu_moe_init_persistent_numa_executor",
            &vllm_ascend::cpu_moe::InitializePersistentNumaExecutor);
-  ops.impl("cpu_moe_packed_forward_numa_persistent",
+  ops.impl("cpu_moe_packed_forward_numa_phased",
            &vllm_ascend::cpu_moe::PackedPersistentNumaFusedMoE);
 }

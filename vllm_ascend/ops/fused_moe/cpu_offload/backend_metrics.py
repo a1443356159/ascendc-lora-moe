@@ -58,6 +58,8 @@ ROUTING_DISTRIBUTION_NAMES = (
     "node_worker_tail_us",
 )
 
+_PROJECTION_TASK_COLUMNS = 96
+
 
 @dataclass
 class _Timing:
@@ -283,10 +285,21 @@ def describe_owner_numa_schedule(
     threads_per_node: Sequence[int],
     *,
     prefill: bool = False,
+    hidden_size: int | None = None,
+    intermediate_size: int | None = None,
 ) -> dict[str, list[int]]:
     """Mirror the current persistent owner-NUMA planning policy for profiling."""
     if not threads_per_node or any(threads <= 0 for threads in threads_per_node):
         raise ValueError("threads_per_node must contain positive values")
+    if prefill and (
+        hidden_size is None
+        or hidden_size <= 0
+        or intermediate_size is None
+        or intermediate_size <= 0
+    ):
+        raise ValueError(
+            "Prefill scheduling requires positive hidden/intermediate sizes"
+        )
     node_count = len(threads_per_node)
     node_experts: list[list[int]] = [[] for _ in range(node_count)]
     for expert, routes in enumerate(expert_counts):
@@ -318,11 +331,23 @@ def describe_owner_numa_schedule(
             continue
         node_threads = int(threads_per_node[node])
         if prefill:
-            active_threads = min(active_experts, node_threads)
-            observation["scheduler_team_size"].append(1)
+            assert hidden_size is not None
+            assert intermediate_size is not None
+            w13_shards = _projection_shard_count(
+                intermediate_size, node_threads
+            )
+            w2_shards = _projection_shard_count(hidden_size, node_threads)
+            max_tasks = max(
+                active_experts * 2 * w13_shards,
+                active_experts * w2_shards,
+            )
+            active_threads = min(max_tasks, node_threads)
+            observation["scheduler_team_size"].append(
+                max(w13_shards, w2_shards)
+            )
             observation["scheduler_active_threads"].append(active_threads)
             observation["scheduler_waves"].append(
-                math.ceil(active_experts / active_threads)
+                math.ceil(max_tasks / active_threads)
             )
             continue
         max_routes = max(expert_counts[expert] for expert in experts)
@@ -336,6 +361,13 @@ def describe_owner_numa_schedule(
         observation["scheduler_active_threads"].append(active_threads)
         observation["scheduler_waves"].append(waves)
     return observation
+
+
+def _projection_shard_count(width: int, node_threads: int) -> int:
+    return max(
+        1,
+        min(node_threads, math.ceil(width / _PROJECTION_TASK_COLUMNS)),
+    )
 
 
 def _desired_threads_per_expert(expert_routes: int) -> int:

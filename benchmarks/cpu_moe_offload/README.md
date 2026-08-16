@@ -364,12 +364,19 @@ The default backend remains `torch_reference`.
 weight placement. Experts are deterministically sharded across the selected
 NUMA nodes. One process-wide executor creates and pins its workers once, then
 all 48 MoE layers reuse it. Decode retains the cooperative expert path and
-assigns at most four local workers to one expert. Prefill uses one persistent
-worker per expert and a per-node atomic queue ordered by descending expert M:
-an idle worker immediately claims the next complete W13/SwiGLU/W2 task, with
-no fixed expert wave barrier. Only workers used by the current routing plan
-wake up. Weight-packing threads remain pinned while first-touching each
-expert's output pages.
+assigns at most four local workers to one expert. Prefill uses phased per-node
+atomic queues for W13 input packing, Gate/Up projection ranges, activation,
+W2 input packing, and W2 projection ranges. Projection work is split into
+four-column-aligned ranges of about 96 columns, so workers can cooperate on an
+expert without creating nested thread teams. Node barriers only separate true
+W13/activation/W2 dependencies. After W2, active workers own distinct tokens
+for weighted reduction. Only workers used by the current routing plan wake up.
+Weight-packing threads remain pinned while first-touching each expert's output
+pages.
+
+The phased scheduler changes the optional extension ABI. Rebuild the small CPU
+extension after switching to this branch; `packed_numa` fails closed if only
+the older whole-expert operator is installed.
 
 The backend requires an explicit CPU list so it cannot silently occupy CANN,
 ACL, or IRQ cores. On the current 8-node machine, NPU0 uses node6 cores
@@ -398,8 +405,8 @@ the rebuilt persistent path with 24 threads first, then profile 168 threads;
 do not assume all cores are beneficial until the real result confirms it. The
 profile records the resolved CPU IDs, node offsets, threads per node, and
 persistent executor worker/bind/submission statistics. See
-`docs/cpu-moe-persistent-numa-pool-plan.md` for the current scheduler and
-acceptance details.
+`docs/cpu-moe-prefill-scheduling-numa-sharding-plan.md` for the current
+scheduler and acceptance details.
 
 Run the default P0 workload (`128` input tokens, `16` forced output tokens):
 
@@ -453,12 +460,11 @@ Detailed backend timing is controlled by
 normal CPU-offload execution leaves it disabled and follows the uninstrumented
 backend path.
 
-For `packed_neon` and `packed_numa`, W13/activation/W2 timings partition the
-parallel expert wall time in proportion to accumulated per-expert task time.
-For the persistent executor, each expert phase uses the maximum duration of
-its participating workers before the proportional wall-time partition. The
-reported phases therefore remain additive percentages of backend wall time
-rather than summed worker CPU time.
+For `packed_neon`, W13/activation/W2 timings partition the parallel expert wall
+time in proportion to accumulated per-expert task time. For phased
+`packed_numa` Prefill, the duration of each phase is the maximum node duration;
+Decode retains the per-expert cooperative timing. The reported phases remain
+additive percentages of backend wall time rather than summed worker CPU time.
 
 ### Prefill scaling curve
 
@@ -501,10 +507,11 @@ endpoints. Add `--skip-packed-neon-reference` when only the NUMA scaling curve
 is needed.
 
 Every measured report includes the expert-M histogram, current owner-NUMA
-team/wave decisions, derived GFLOP/s, and a lower-bound weight bandwidth.
-Rebuilding the optional CPU extension additionally records each node's worker
-makespan and tail wait. The runner accepts the previous two-output extension
-schema too, so curve collection does not have to wait for that rebuild.
+projection-shard/task-round decisions, derived GFLOP/s, and a lower-bound
+weight bandwidth. The phased optional CPU extension also records each node's
+worker makespan and tail wait. An older extension must be rebuilt before this
+branch can run `packed_numa`, preventing accidental comparison with the old
+whole-expert scheduler.
 
 Results are written incrementally, so completed configurations remain usable
 if a later engine fails:

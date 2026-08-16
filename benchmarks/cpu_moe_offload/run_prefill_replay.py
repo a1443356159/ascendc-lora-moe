@@ -229,7 +229,15 @@ def _run_forward(
 ) -> tuple[torch.Tensor, list[int]]:
     if backend == "packed_numa":
         assert topology is not None
-        output, timings, _ = torch.ops._C_ascend.cpu_moe_packed_forward_numa_persistent(
+        if not hasattr(
+            torch.ops._C_ascend, "cpu_moe_packed_forward_numa_phased"
+        ):
+            raise RuntimeError(
+                "packed_numa replay requires rebuilding the optional CPU "
+                "MoE extension with phased task scheduling"
+            )
+        phased_forward = torch.ops._C_ascend.cpu_moe_packed_forward_numa_phased
+        output, timings, _ = phased_forward(
             hidden_states,
             topk_ids,
             topk_weights,

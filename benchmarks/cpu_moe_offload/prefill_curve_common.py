@@ -87,7 +87,8 @@ def render_curve_markdown(curve: dict[str, Any]) -> str:
         "",
         "| Input | Backend | Threads | TTFT | Backend total | CPU MoE tok/s | "
         "GEMM total | GFLOP/s | Min GB/s | Active E | Expert M mean/P50/P95/max | "
-        "Team | Active workers/node | Waves/node max | Chunked |",
+        "Projection shards | Active workers/node | "
+        "Task rounds/node max | Chunked |",
         "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
         "---: | --- | ---: | ---: | ---: | --- |",
     ]
@@ -135,7 +136,8 @@ def render_curve_markdown(curve: dict[str, Any]) -> str:
             "- Effective GFLOP/s uses attributed W13+W2 GEMM time.",
             "- Minimum GB/s assumes every active expert weight is read once; it is "
             "not a hardware-counter measurement.",
-            "- Scheduler fields are exact for the current owner-NUMA policy; node "
+            "- Scheduler fields are exact for the current owner-NUMA policy; in "
+            "Prefill, team/wave fields mean projection shards/task rounds. Node "
             "timings require a rebuilt extension that exposes them.",
             "",
         )

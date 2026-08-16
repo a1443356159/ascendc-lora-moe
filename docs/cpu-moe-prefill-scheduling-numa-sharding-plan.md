@@ -17,14 +17,24 @@ NUMA backend。完整结果位于：
 模型，48 层权重驻留后的 NUMA locality/内存压力仍需完整曲线验证。replay 只作为
 快速算子回归门禁，不能替代端到端验收。
 
-基于完整曲线，阶段二先实现风险较低的第一步，而不是一次移植完整 KT tile 调度：
+基于完整曲线，阶段二的 whole-expert 动态队列没有恢复多线程 scaling，因此在
+`feature/cpu-moe-kt-task-scheduler` 继续实现 KT 风格的分阶段投影任务调度：
 
-- Prefill 每个 NUMA node 使用独立原子 expert 队列；
-- active experts 按 M 从大到小入队，持久 worker 完成一个完整
-  W13/SwiGLU/W2 后立即领取下一个；
-- Prefill 暂时每 expert 一个 worker，取消固定 wave barrier；
+- Prefill 每个 NUMA node 分别建立 W13 pack、Gate/Up、activation、W2 pack、
+  W2 的原子任务队列；
+- active experts 仍按 M 从大到小排列，但计算任务再按 96 个输出列切分，M/cache
+  blocking 继续由 packed kernel 内部决定；
+- Gate 和 Up 使用独立 projection tasks，W13 阶段完成后才进入 activation，随后
+  进入 W2；同步点只存在于真实的数据依赖边界；
+- W2 完成后由所有 active workers 按 token 唯一分配 weighted reduction，不再由
+  EngineCore 调用线程串行规约；
 - Decode 保留原有 1/2/4-worker cooperative path；
-- 后续只有在完整曲线证明单 expert 大 M 成为瓶颈后，再增加 expert 内 tile 任务。
+- 新 operator 使用 `cpu_moe_packed_forward_numa_phased` 名称，旧 extension 必须
+  重编，避免静默执行旧 whole-expert 路径。
+
+这一版尚未实现 NUMA intermediate-dimension 权重切片，也没有把 activation 与
+W13 microkernel 融合。固定 96 列只是内部初始任务粒度，必须由 replay 和完整
+128/512/2048/4096 曲线校准后才能视为稳定策略。
 
 ## 1. 背景与当前结论
 
@@ -166,7 +176,7 @@ forward 中每个 expert 的真实 `M`，同时决定：
 每个 NUMA node 保留独立的持久 worker 子池和本地任务队列。第一版禁止跨 node
 窃取需要访问远端权重的任务，只允许 node 内动态领取任务。
 
-建议将一个 expert 拆为以下依赖阶段：
+当前实现将一个 expert 拆为以下依赖阶段：
 
 ```text
 gathered activation
@@ -181,12 +191,14 @@ W2 output-column tiles
 routing-weighted reduction
 ```
 
-- W13 task 同时计算配对的 Gate/Up intermediate blocks，避免重复读取输入；
-- activation 与对应 intermediate block 融合，减少临时数据遍历；
+- W13 Gate/Up task 分别计算同一 intermediate-column range；两类任务共享已经
+  cache-blocked 的 expert input，但暂不做 fused Gate+Up microkernel；
+- activation task 负责同一 intermediate-column range，阶段间通过 node-local
+  barrier 保证 W13 输出完整；
 - W2 沿输出列切任务，避免不同 worker 对同一输出做原子累加；
-- 只在单个 expert 的真实数据依赖处同步，不设置全 node 的 expert wave barrier；
-- node 内优先连续调度同一 expert 的相关 tiles，以提高输入和中间结果缓存命中；
-- 小 expert 保持一个 worker，大 expert 才逐步拆成多个 tiles。
+- 全 node 只在 W13→activation→W2 的真实数据依赖处同步，不再设置 expert wave；
+- 每个阶段使用原子 fetch-add 动态领取任务，避免慢 expert 固定占有一个 worker；
+- weighted reduction 由 token owner 独占输出行，不使用原子加或跨 worker 规约。
 
 ### 4.3 动态策略
 

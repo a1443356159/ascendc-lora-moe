@@ -453,9 +453,9 @@ def _render_bucket(label: str, bucket: dict[str, Any]) -> list[str]:
         ("node_routed_slots", "Routed slots/node"),
         ("node_active_experts", "Active experts/node"),
         ("node_max_expert_m", "Maximum expert M/node"),
-        ("scheduler_team_size", "Team size/node"),
+        ("scheduler_team_size", "Decode team / Prefill projection shards"),
         ("scheduler_active_threads", "Active workers/node"),
-        ("scheduler_waves", "Waves/node"),
+        ("scheduler_waves", "Decode waves / Prefill task rounds"),
         ("node_makespan_us", "Node makespan (us)"),
         ("node_worker_tail_us", "Node worker tail (us)"),
     )

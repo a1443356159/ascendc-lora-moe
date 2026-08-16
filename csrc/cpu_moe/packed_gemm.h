@@ -67,4 +67,12 @@ void PackedGemmThread(const float* packed_input, const float* packed_weight,
                       float* output, int m, int n, int k, int thread_id,
                       int thread_count, const GemmConfig& config = {});
 
+// Compute a caller-owned, four-column-aligned output projection range.  This
+// entry never creates a nested thread team; it is intended for an outer task
+// scheduler that assigns independent N ranges to persistent workers.
+void PackedGemmOutputRange(const float* packed_input,
+                           const float* packed_weight, float* output, int m,
+                           int n, int k, int n_begin, int n_end,
+                           const GemmConfig& config = {});
+
 }  // namespace qwen3_moe_gemm

@@ -40,7 +40,7 @@ class PackedNumaCpuMoEBackend:
             for name in (
                 "cpu_moe_pack_weight_numa",
                 "cpu_moe_init_persistent_numa_executor",
-                "cpu_moe_packed_forward_numa_persistent",
+                "cpu_moe_packed_forward_numa_phased",
             )
             if not hasattr(torch.ops._C_ascend, name)
         ]
@@ -107,7 +107,7 @@ class PackedNumaCpuMoEBackend:
         w2_weight: torch.Tensor,
     ) -> torch.Tensor:
         collect_metrics = self.detailed_metrics.enabled
-        result = torch.ops._C_ascend.cpu_moe_packed_forward_numa_persistent(
+        result = torch.ops._C_ascend.cpu_moe_packed_forward_numa_phased(
             hidden_states.contiguous(),
             topk_ids.contiguous(),
             topk_weights.to(dtype=torch.float32).contiguous(),
@@ -130,6 +130,8 @@ class PackedNumaCpuMoEBackend:
                 route_counts,
                 self.topology.threads_per_node,
                 prefill=int(hidden_states.shape[0]) > 1,
+                hidden_size=int(hidden_states.shape[1]),
+                intermediate_size=int(w2_weight.shape[2]),
             )
             if node_metrics is not None and node_metrics.numel():
                 self._merge_cpp_node_metrics(

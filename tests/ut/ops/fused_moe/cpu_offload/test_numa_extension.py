@@ -53,11 +53,11 @@ def _load_extension() -> None:
             pytest.skip(str(error))
         raise
     if not hasattr(
-        torch.ops._C_ascend, "cpu_moe_packed_forward_numa_persistent"
+        torch.ops._C_ascend, "cpu_moe_packed_forward_numa_phased"
     ):
         pytest.skip(
             "optional CPU MoE extension has not been rebuilt for the "
-            "persistent packed_numa executor"
+            "phased packed_numa executor"
         )
 
 
@@ -81,13 +81,13 @@ def test_numa_backend_matches_reference(
 ) -> None:
     cpu_ids, _, cpu_set = _available_test_cpus()
     generator = torch.Generator().manual_seed(tokens * 10 + topk)
-    hidden_states = torch.randn(tokens, 64, generator=generator, dtype=dtype)
+    hidden_states = torch.randn(tokens, 128, generator=generator, dtype=dtype)
     topk_ids = torch.randint(0, 8, (tokens, topk), generator=generator)
     topk_weights = torch.softmax(
         torch.randn(tokens, topk, generator=generator), dim=-1
     )
-    w13_weight = torch.randn(8, 64, 64, generator=generator)
-    w2_weight = torch.randn(8, 64, 32, generator=generator)
+    w13_weight = torch.randn(8, 256, 128, generator=generator)
+    w2_weight = torch.randn(8, 128, 128, generator=generator)
     expected = TorchReferenceCpuMoEBackend().forward(
         hidden_states, topk_ids, topk_weights, w13_weight, w2_weight
     )
@@ -136,16 +136,16 @@ def test_persistent_executor_is_reused_across_backends_and_forwards() -> None:
     assert after_forward[3] == after_init[3] + 2
 
 
-def test_prefill_reports_dynamic_single_thread_expert_queues() -> None:
+def test_prefill_reports_projection_sharded_task_queues() -> None:
     cpu_ids, _, cpu_set = _available_test_cpus()
     metrics = CpuMoEBackendMetrics(True)
     backend = PackedNumaCpuMoEBackend(
         threads=len(cpu_ids), cpu_set=cpu_set, detailed_metrics=metrics
     )
-    weight13 = torch.randn(8, 16, 8)
-    weight2 = torch.randn(8, 8, 8)
+    weight13 = torch.randn(8, 256, 128)
+    weight2 = torch.randn(8, 128, 128)
     packed13, packed2 = backend.prepare_weights(weight13, weight2)
-    hidden_states = torch.randn(8, 8)
+    hidden_states = torch.randn(8, 128)
     topk_ids = torch.arange(8).repeat(8, 1)
     topk_weights = torch.full((8, 8), 1 / 8)
 
@@ -154,8 +154,8 @@ def test_prefill_reports_dynamic_single_thread_expert_queues() -> None:
     )
 
     bucket = metrics.snapshot()["buckets"]["multi_token_forward"]
-    assert bucket["distributions"]["scheduler_team_size"]["min"] == 1
-    assert bucket["distributions"]["scheduler_team_size"]["max"] == 1
+    assert bucket["distributions"]["scheduler_team_size"]["min"] == 2
+    assert bucket["distributions"]["scheduler_team_size"]["max"] == 2
 
 
 def test_persistent_executor_rejects_a_second_process_topology() -> None:

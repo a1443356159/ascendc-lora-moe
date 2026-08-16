@@ -30,7 +30,8 @@
 | `feature/cpu-moe-offline-fp32-weights` | `3bde9578` | 离线 FP32 CPU expert 权重及持久化加载 | 已提交并实测 |
 | `feature/cpu-moe-packed-neon-backend` | `ed628dc3` | packed NEON kernel 和 expert-parallel CPU backend | 基线已提交 |
 | `feature/cpu-moe-numa-parallel` | `46af7196` | 跨 NUMA expert 分片与 NUMA 内 cooperative kernel | 已集成到 persistent 分支里程碑 |
-| `feature/cpu-moe-persistent-numa-pool` | `46af7196` | 持久 NUMA executor、Prefill scaling/replay 与动态队列 | `THIS COMMIT` 里程碑 |
+| `feature/cpu-moe-persistent-numa-pool` | `c83e3d45` | 持久 NUMA executor、Prefill scaling/replay 与动态队列 | 已提交 |
+| `feature/cpu-moe-kt-task-scheduler` | `c83e3d45` | KT 风格 Prefill 分阶段投影任务调度 | `THIS COMMIT` |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -348,7 +349,7 @@ git diff --check：通过
 未执行 NPU 测试、完整模型加载或性能 profile；本提交只建立 CPU kernel 和独立
 二进制边界。
 
-### `THIS COMMIT` — `perf(moe): add expert-parallel packed backend`
+### `46af7196` — `perf(moe): add expert-parallel packed backend`
 
 目标：将 packed GEMV/GEMM 正式接入 Qwen3-VL CPU offload，在单次 C++ operator
 调用中完成整个 routed MoE，并使用专家间并行取代 reference backend 的串行专家
@@ -408,7 +409,7 @@ BF16 mean abs diff：2.44e-4 / 1.43e-6
 
 ## `feature/cpu-moe-numa-parallel`
 
-### `THIS COMMIT`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
+### `c83e3d45`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
 
 目标：突破原 `packed_neon` 在 decode 时“一 expert 一线程、最多约 Top-K 个有效核”
 的并行上限，在多 NUMA 上并行 experts，并用 NUMA 内线程团队协作单个 GEMV/GEMM。
@@ -464,7 +465,7 @@ correctness 和三轮性能 profile。`format.sh ci` 也未执行，因为当前
 
 ## `feature/cpu-moe-persistent-numa-pool`
 
-### `THIS COMMIT` — `perf(moe): add persistent NUMA prefill scheduler`
+### `c83e3d45` — `perf(moe): add persistent NUMA prefill scheduler`
 
 目标：根据 `packed_numa/24` 和 `/168` 实测消除每层大 OpenMP team、
 重复 affinity 系统调用和全团队小阶段 barrier，同时保留 NUMA-local
@@ -534,7 +535,7 @@ git diff --check: 通过
 - 下一步跑 `packed_numa/24`，正确性和 binds/submissions 符合预期后
   直接跑 `/168`。
 
-### `THIS COMMIT`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
+### `c83e3d45`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
 
 目标：在进入动态二维调度前补齐 Prefill 的 input-size/thread scaling 曲线，记录
 每个 expert 的真实 `M` 分布和当前 persistent owner-NUMA 调度决策。
@@ -594,7 +595,7 @@ warning；改为 `-isystem` 后项目源文件严格静态编译通过。
 实现动态二维调度阈值；曲线产出后以 M 分布、GFLOP/s、带宽下界和 NUMA tail 决定
 tiny/medium/large-M 的任务粒度。
 
-### `THIS COMMIT`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
+### `c83e3d45`（集成阶段）— `perf(moe): add persistent NUMA prefill scheduler`
 
 目标：用分钟内可完成的 CPU-only replay 判断其能否替代完整 48 层曲线，并在真实
 曲线结论基础上消除 Prefill 固定 wave barrier。
@@ -662,3 +663,55 @@ git diff --check：通过
 持久 executor 复用和动态 Prefill queue metric 测试。14 个 warning 仍为环境中既有的
 `torch.jit.script_method` deprecation warning。本次整理没有重编 extension、没有加载
 模型，也没有启动 NPU；真实硬件性能数据沿用上文已记录的用户实测结果。
+
+## `feature/cpu-moe-kt-task-scheduler`
+
+### `THIS COMMIT` — `perf(moe): add phased CPU expert task scheduling`
+
+目标：突破 whole-expert queue 中“一个 expert 最多使用一个 worker”的上限，让
+Prefill 在 96/168 threads 下能同时利用 expert 间和 projection 内并行；Decode
+继续使用已经验证过的 cooperative GEMV 路径。
+
+主要变化：
+
+- packed GEMM 新增 caller-owned `PackedGemmOutputRange`，计算四列对齐的独立
+  output-column range，不创建嵌套线程团队，M/MC/KC blocking 仍由 kernel 内部处理；
+- Prefill 每个 owner NUMA node 按 W13 input pack、Gate/Up projection、activation、
+  W2 input pack、W2 projection 建立原子 fetch-add 任务队列；
+- projection 以 96 列为初始任务粒度，W13 每 expert 产生
+  `2 × ceil(I/96)` 个计算任务，W2 产生 `ceil(H/96)` 个计算任务；
+- node-local barrier 只放在阶段真实依赖边界，不再由一个 worker 执行完整
+  W13/SwiGLU/W2，也不恢复 expert wave barrier；
+- 所有 node 完成 W2 后，active persistent workers 按 token 唯一分配 weighted
+  reduction；每个输出行只有一个 owner，不需要原子累加；
+- C++/Python 调度镜像把原 `team size/waves` 指标在 Prefill 下解释为
+  projection shards/task rounds，并继续严格校验扩展返回值；
+- 新 operator ABI 为 `cpu_moe_packed_forward_numa_phased`，旧 `.so` 会明确要求重编，
+  避免性能测试误跑旧 whole-expert implementation；
+- Decode 路径、权重格式、NUMA expert owner 和用户配置保持不变。
+
+当前完成的无 NPU 验证：
+
+```text
+C++ packed/persistent/NUMA/binding 源文件 -fopenmp -Wall -Wextra -Werror
+  -fsyntax-only：通过
+pytest CPU MoE + benchmark helpers + envs：115 passed，10 skipped，14 warnings
+python -m compileall（benchmark/CPU MoE/tests）：通过
+git diff --check：通过
+```
+
+未执行：optional CPU extension 重编、新 phased operator 数值测试、replay-after、
+真实模型加载、NPU correctness 和完整 Prefill 曲线。新 extension 数值测试已覆盖
+FP32/BF16、M=1/7/33、投影分片指标和 persistent executor 复用，但要在用户重编
+小型 `.so` 后才能执行。10 个 skipped 均来自等待新 ABI 重编的 NUMA extension
+module；14 个 warning 均为环境既有的 `torch.jit.script_method` deprecation warning。
+`ruff`、`clang-format` 和 `pre-commit` 当前环境均未安装，因此没有运行
+`bash format.sh ci`，本轮没有擅自安装开发依赖。
+
+已知限制与下一步：
+
+- 96 列任务粒度是基于当前 packed kernel `NC=192` 的首版值，尚未由真实曲线校准；
+- W13 Gate/Up 尚未融合成单个 microkernel，activation 仍单独遍历中间 buffer；
+- 仍是 owner-NUMA 完整 expert 权重，未实现 intermediate-dimension NUMA 切片；
+- 重编后先跑 CPU-only 数值测试和单层 replay，再由用户执行完整
+  24/96/168-thread Prefill curve，未满足阶段二门槛时不替换稳定分支。

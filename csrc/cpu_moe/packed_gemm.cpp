@@ -826,4 +826,48 @@ void PackedGemmThread(const float* packed_input, const float* packed_weight,
                 thread_id, thread_count);
 }
 
+void PackedGemmOutputRange(const float* packed_input,
+                           const float* packed_weight, float* output, int m,
+                           int n, int k, int n_begin, int n_end,
+                           const GemmConfig& config) {
+  if (packed_input == nullptr || packed_weight == nullptr || output == nullptr) {
+    throw std::invalid_argument(
+        "Output-range packed GEMM received a null pointer");
+  }
+  ValidateConfig(m, n, k, config);
+  if (n_begin < 0 || n_begin >= n_end || n_end > n ||
+      n_begin % kOutputBlock != 0 || n_end % kOutputBlock != 0) {
+    throw std::invalid_argument(
+        "Packed GEMM output range must be non-empty, in bounds, and aligned "
+        "to four columns");
+  }
+
+  const Blocking blocking = SelectBlocking(m, k, config);
+  if (m <= kTinyMThreshold) {
+    ComputeTinyRange<false>(packed_input, packed_weight, output, m, n, k,
+                            n_begin, n_end);
+    return;
+  }
+
+  const int m_blocks = (m + blocking.mc - 1) / blocking.mc;
+  const int k_blocks = (k + blocking.kc - 1) / blocking.kc;
+  for (int m_block = 0; m_block < m_blocks; ++m_block) {
+    for (int column_block = n_begin; column_block < n_end;
+         column_block += blocking.nc) {
+      const int column_end = std::min(n_end, column_block + blocking.nc);
+      for (int k_block = 0; k_block < k_blocks; ++k_block) {
+        if (k_block == 0) {
+          ComputeBlockedTile<false>(
+              packed_input, packed_weight, output, m, n, k, blocking,
+              m_block, column_block, column_end, k_block);
+        } else {
+          ComputeBlockedTile<true>(
+              packed_input, packed_weight, output, m, n, k, blocking,
+              m_block, column_block, column_end, k_block);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace qwen3_moe_gemm

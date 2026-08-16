@@ -102,19 +102,42 @@ def test_cpp_node_metrics_extend_and_validate_scheduler_observation() -> None:
     assert observation["node_worker_tail_us"] == [7, 9]
 
 
-def test_prefill_schedule_uses_single_thread_dynamic_expert_queues() -> None:
+def test_prefill_schedule_uses_projection_sharded_phase_queues() -> None:
     observation = describe_owner_numa_schedule(
-        [8, 2, 0, 4, 3], [2, 2], prefill=True
+        [8, 2, 0, 4, 3],
+        [2, 2],
+        prefill=True,
+        hidden_size=192,
+        intermediate_size=192,
     )
 
     assert observation == {
         "node_routed_slots": [11, 6],
         "node_active_experts": [2, 2],
         "node_max_expert_m": [8, 4],
-        "scheduler_team_size": [1, 1],
+        "scheduler_team_size": [2, 2],
         "scheduler_active_threads": [2, 2],
-        "scheduler_waves": [1, 1],
+        "scheduler_waves": [4, 4],
     }
+
+
+def test_prefill_schedule_exposes_qwen_projection_task_rounds() -> None:
+    observation = describe_owner_numa_schedule(
+        [1] * 8,
+        [24, 24, 24, 24],
+        prefill=True,
+        hidden_size=2048,
+        intermediate_size=768,
+    )
+
+    assert observation["scheduler_team_size"] == [22, 22, 22, 22]
+    assert observation["scheduler_active_threads"] == [24, 24, 24, 24]
+    assert observation["scheduler_waves"] == [2, 2, 2, 2]
+
+
+def test_prefill_schedule_requires_projection_sizes() -> None:
+    with pytest.raises(ValueError, match="hidden/intermediate sizes"):
+        describe_owner_numa_schedule([1, 2], [2, 2], prefill=True)
 
 
 def test_cpp_node_metrics_reject_scheduler_drift() -> None:
