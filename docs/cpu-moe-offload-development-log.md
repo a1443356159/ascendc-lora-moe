@@ -967,3 +967,38 @@ git diff --check：通过
 为环境既有`torch.jit.script_method`弃用提示。本轮遵照仓库约束，没有重编extension、
 没有启动NPU。下一步由用户重编后先跑CPU数值正确性，再在NPU3分别以`spin_us=0`和
 `5000`做无trace三轮profile；若性能改善后再开一轮worker trace验证启动扇出是否下降。
+
+### `docs(moe): record hybrid spin worker trace results`
+
+用户随后重编extension并完成NPU3实测。无trace结果目录为
+`20260817T115610Z-p0-in128-out16-r3`：Decode为
+`1.852/1.833/1.836 token/s`，backend为`404.2/402.3/403.7 ms/token`。相对历史
+无自旋结果没有达到10%门槛，稳定性能基本不变。
+
+带worker trace结果目录为`20260817T121012Z-p0-in128-out16-r3`：Decode为
+`1.868/1.882/1.868 token/s`，backend为`403.7/400.5/403.9 ms/token`。与旧trace
+`20260817T045229Z-p0-in128-out16-r3`对比：
+
+- 28个worker的跨NUMA启动扇出P50由`2.89-3.21 ms`降至`1.68-1.74 ms`；
+- 启动扇出P95由`14.19-15.91 ms`降至`1.93-1.96 ms`，最大值由`26.7-32.9 ms`
+  降至`6.9-9.0 ms`；
+- layer makespan P95由`15.84-18.21 ms`降至`8.83-8.92 ms`，原来固定拖尾的NUMA7
+  不再占据多数last-W2 arrival；
+- 但layer makespan P50只由`8.29-8.61 ms`降至`8.11-8.19 ms`，所以稳定吞吐改善很小。
+
+进一步从原始固定时间戳按每个layer call计算
+`max(global_barrier_exit)-max(global_barrier_enter)`，发现global barrier release tail
+由旧版本P50约`0.022 ms`、P95约`0.037-0.043 ms`，退化为新版本几乎恒定的
+P50约`5.025 ms`、P95约`5.035 ms`。该值与Decode worker的`5000 us`自旋窗口完全对齐。
+
+根因判断：混合自旋已经有效消除condition-variable唤醒长尾，但`TeamBarrier`仍在热等待
+循环调用`std::this_thread::yield()`（Linux `sched_yield`）。部分barrier waiter主动退出
+CPU调度后，新的runnable自旋worker使其不能在generation更新后立即恢复，形成约5 ms
+release拖尾。executor必须等待所有worker离开callback，因此每个MoE层都支付该尾延迟；
+Qwen3-VL共48层，理论累积上限约`240 ms/token`。这一数字是软件timeline推算，不是修复
+后的性能承诺。
+
+下一分支只修复这个已定位的同步交互：将hot `TeamBarrier`等待改成AArch64用户态
+`yield`指令（非Linux `sched_yield`），并复用同一个CPU-relax helper；不调整GEMV、
+NUMA切片或自旋预算。修复后必须用相同trace验证release tail回到微秒级，再看无trace
+端到端收益。
