@@ -147,14 +147,29 @@ def test_numa_tp_decode_schedule_uses_every_node() -> None:
         [2, 3],
         hidden_size=128,
         local_intermediate_size=64,
+        decode_threads_per_numa=2,
     )
 
     assert observation["node_routed_slots"] == [3, 3]
     assert observation["node_active_experts"] == [3, 3]
     assert observation["node_max_expert_m"] == [1, 1]
-    assert observation["scheduler_active_threads"] == [2, 3]
     assert observation["scheduler_team_size"] == [2, 2]
-    assert observation["scheduler_waves"] == [3, 2]
+    assert observation["scheduler_active_threads"] == [2, 2]
+    assert observation["scheduler_waves"] == [1, 1]
+
+
+def test_numa_tp_decode_schedule_caps_workers_to_local_output_blocks() -> None:
+    observation = describe_numa_tp_decode_schedule(
+        [1],
+        [24, 24],
+        hidden_size=128,
+        local_intermediate_size=8,
+        decode_threads_per_numa=4,
+    )
+
+    assert observation["scheduler_team_size"] == [2, 2]
+    assert observation["scheduler_active_threads"] == [2, 2]
+    assert observation["scheduler_waves"] == [1, 1]
 
 
 def test_cpp_node_metrics_reject_scheduler_drift() -> None:

@@ -369,36 +369,35 @@ def describe_numa_tp_decode_schedule(
     *,
     hidden_size: int,
     local_intermediate_size: int,
+    decode_threads_per_numa: int = 4,
 ) -> dict[str, list[int]]:
-    """Describe the all-node intermediate-sharded M=1 execution policy."""
+    """Describe the static, low-thread all-node M=1 execution policy."""
     if not threads_per_node or any(threads <= 0 for threads in threads_per_node):
         raise ValueError("threads_per_node must contain positive values")
     if hidden_size <= 0 or local_intermediate_size <= 0:
         raise ValueError("NUMA-TP projection dimensions must be positive")
+    if decode_threads_per_numa < 1 or decode_threads_per_numa > 64:
+        raise ValueError("decode_threads_per_numa must be in [1,64]")
     if any(routes < 0 for routes in expert_counts):
         raise ValueError("expert route counts must be non-negative")
     routed_slots = sum(expert_counts)
     active_experts = sum(routes > 0 for routes in expert_counts)
     max_expert_m = max(expert_counts, default=0)
-    w13_shards = math.ceil((2 * local_intermediate_size) / _PROJECTION_TASK_COLUMNS)
-    activation_shards = math.ceil(
-        local_intermediate_size / _PROJECTION_TASK_COLUMNS
-    )
-    w2_shards = math.ceil(hidden_size / _PROJECTION_TASK_COLUMNS)
-    max_tasks = routed_slots * max(w13_shards, activation_shards, w2_shards)
+    active_threads = [
+        min(
+            int(node_threads),
+            decode_threads_per_numa,
+            max(1, local_intermediate_size // 4),
+        )
+        for node_threads in threads_per_node
+    ]
     return {
         "node_routed_slots": [routed_slots for _ in threads_per_node],
         "node_active_experts": [active_experts for _ in threads_per_node],
         "node_max_expert_m": [max_expert_m for _ in threads_per_node],
-        "scheduler_team_size": [
-            max(w13_shards, activation_shards, w2_shards)
-            for _ in threads_per_node
-        ],
-        "scheduler_active_threads": [int(value) for value in threads_per_node],
-        "scheduler_waves": [
-            math.ceil(max_tasks / int(value)) if max_tasks else 0
-            for value in threads_per_node
-        ],
+        "scheduler_team_size": active_threads,
+        "scheduler_active_threads": active_threads,
+        "scheduler_waves": [1 if routed_slots else 0 for _ in threads_per_node],
     }
 
 

@@ -29,6 +29,7 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_OFFLOAD",
     "VLLM_ASCEND_CPU_MOE_BACKEND",
     "VLLM_ASCEND_CPU_MOE_THREADS",
+    "VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA",
     "VLLM_ASCEND_CPU_MOE_CPUSET",
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
@@ -155,6 +156,35 @@ def test_enabled_config_accepts_packed_backend_with_sidecar(
 
     assert config.backend == "packed_neon"
     assert config.threads == 20
+
+
+def test_enabled_config_reads_decode_threads_per_numa(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_numa_tp")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(tmp_path))
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_CPUSET", "0-3")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA", "2")
+
+    config = CpuMoEOffloadConfig.from_env()
+
+    assert config.decode_threads_per_numa == 2
+
+
+@pytest.mark.parametrize("value", [0, 65])
+def test_enabled_config_rejects_invalid_decode_threads_per_numa(
+    monkeypatch: pytest.MonkeyPatch, value: int
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv(
+        "VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA", str(value)
+    )
+
+    with pytest.raises(ValueError, match="decode threads per NUMA"):
+        CpuMoEOffloadConfig.from_env()
 
 
 def test_packed_backend_requires_fp32_sidecar(monkeypatch: pytest.MonkeyPatch):

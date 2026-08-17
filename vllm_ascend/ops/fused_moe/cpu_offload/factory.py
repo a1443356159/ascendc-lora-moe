@@ -39,6 +39,7 @@ def create_cpu_moe_backend(
     name: str,
     detailed_metrics: CpuMoEBackendMetrics | None = None,
     threads: int = 0,
+    decode_threads_per_numa: int = 4,
     cpu_set: str | None = None,
 ) -> CpuMoEBackend:
     """Create a CPU backend without maintaining mutable global state."""
@@ -61,6 +62,7 @@ def create_cpu_moe_backend(
             raise ValueError("packed_numa_tp requires an explicit CPU set")
         return PackedNumaTpCpuMoEBackend(
             threads=threads,
+            decode_threads_per_numa=decode_threads_per_numa,
             cpu_set=cpu_set,
             detailed_metrics=detailed_metrics,
         )

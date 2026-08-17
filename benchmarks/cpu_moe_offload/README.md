@@ -423,6 +423,18 @@ model, CPU set, thread count, input/output lengths, and repeats identical for
 the baseline comparison. Detailed architecture, limitations, and acceptance
 criteria are in `docs/cpu-moe-numa-tp-implementation.md`.
 
+The lightweight Decode experiment additionally accepts:
+
+```text
+--cpu-decode-threads-per-numa 4
+```
+
+This limits only the active M=1 NUMA-TP workers on each node. The persistent
+pool and multi-token Prefill still use `--cpu-threads` and the full selected
+topology. Start with 4; test 2 and 8 only if the first complete profile is
+competitive. See `docs/cpu-moe-lightweight-numa-tp.md` for the exact stop
+gate and comparison commands.
+
 Run the default P0 workload (`128` input tokens, `16` forced output tokens):
 
 ```bash

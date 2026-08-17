@@ -82,7 +82,7 @@ def _require_numa_tp_extension() -> None:
         name
         for name in (
             "cpu_moe_pack_weights_numa_tp",
-            "cpu_moe_packed_forward_numa_tp_decode",
+            "cpu_moe_packed_forward_numa_tp_decode_static",
         )
         if not hasattr(torch.ops._C_ascend, name)
     ]
@@ -140,7 +140,7 @@ def test_numa_tp_backend_matches_reference_and_preserves_prefill(
         hidden_states, topk_ids, topk_weights, w13_weight, w2_weight
     )
     backend = PackedNumaTpCpuMoEBackend(
-        threads=len(cpu_ids), cpu_set=cpu_set
+        threads=len(cpu_ids), cpu_set=cpu_set, decode_threads_per_numa=1
     )
     packed_w13, packed_w2 = backend.prepare_weights(w13_weight, w2_weight)
 

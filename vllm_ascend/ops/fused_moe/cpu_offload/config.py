@@ -46,6 +46,7 @@ class CpuMoEOffloadConfig:
     profile_detailed: bool = False
     fp32_weights_path: str | None = None
     threads: int = 0
+    decode_threads_per_numa: int = 4
     cpu_set: str | None = None
 
     @classmethod
@@ -64,6 +65,9 @@ class CpuMoEOffloadConfig:
             fp32_weights_path=envs.VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH.strip()
             or None,
             threads=envs.VLLM_ASCEND_CPU_MOE_THREADS,
+            decode_threads_per_numa=(
+                envs.VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA
+            ),
             cpu_set=envs.VLLM_ASCEND_CPU_MOE_CPUSET.strip() or None,
         )
         config.validate_mvp()
@@ -89,6 +93,11 @@ class CpuMoEOffloadConfig:
         if self.threads < 0 or self.threads > 256:
             raise ValueError(
                 f"CPU MoE threads must be in [0,256], got {self.threads}"
+            )
+        if self.decode_threads_per_numa < 1 or self.decode_threads_per_numa > 64:
+            raise ValueError(
+                "CPU MoE decode threads per NUMA must be in [1,64], got "
+                f"{self.decode_threads_per_numa}"
             )
         if (
             self.backend

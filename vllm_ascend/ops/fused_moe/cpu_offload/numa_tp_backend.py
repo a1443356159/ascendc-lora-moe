@@ -28,6 +28,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         self,
         threads: int,
         cpu_set: str,
+        decode_threads_per_numa: int = 4,
         detailed_metrics: CpuMoEBackendMetrics | None = None,
     ) -> None:
         super().__init__(
@@ -39,7 +40,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             name
             for name in (
                 "cpu_moe_pack_weights_numa_tp",
-                "cpu_moe_packed_forward_numa_tp_decode",
+                "cpu_moe_packed_forward_numa_tp_decode_static",
             )
             if not hasattr(torch.ops._C_ascend, name)
         ]
@@ -48,6 +49,12 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 "packed_numa_tp requires rebuilding the optional CPU MoE "
                 f"extension; missing operators: {missing_ops}"
             )
+        if decode_threads_per_numa < 1 or decode_threads_per_numa > 64:
+            raise ValueError(
+                "decode_threads_per_numa must be in [1,64], got "
+                f"{decode_threads_per_numa}"
+            )
+        self.decode_threads_per_numa = decode_threads_per_numa
         self._tp_w13: torch.Tensor | None = None
         self._tp_w2: torch.Tensor | None = None
 
@@ -86,7 +93,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             raise RuntimeError("NUMA-TP weights were not prepared")
         collect_metrics = self.detailed_metrics.enabled
         output, timings_ns = (
-            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode(
+            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_static(
                 hidden_states.contiguous(),
                 topk_ids.contiguous(),
                 topk_weights.to(dtype=torch.float32).contiguous(),
@@ -94,6 +101,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 self._tp_w2,
                 list(self.topology.cpu_ids),
                 list(self.topology.node_offsets),
+                self.decode_threads_per_numa,
                 collect_metrics,
             )
         )
@@ -116,6 +124,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                     self.topology.threads_per_node,
                     hidden_size=int(hidden_states.shape[1]),
                     local_intermediate_size=int(self._tp_w2.shape[3]),
+                    decode_threads_per_numa=self.decode_threads_per_numa,
                 ),
                 timings_ms={
                     name: value / 1_000_000

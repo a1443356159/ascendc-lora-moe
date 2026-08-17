@@ -145,3 +145,8 @@ python benchmarks/cpu_moe_offload/run_cpu_profile.py \
 `I_local=112`，同时每层引入细粒度原子队列和多阶段 barrier，调度/同步成本超过了
 本地带宽收益。若后续重开该方向，应先在单层 replay 中验证 2/4 路 grouped TP、
 粗粒度 node-local GEMV 和轻量 reduction，不能直接延续当前 7 路实现。
+
+后续实验已在 `feature/cpu-moe-lightweight-numa-tp` 分支按“保留 7 路权重分片、减少
+每节点活跃线程与同步次数”的方式重开，设计和测试门槛见
+`docs/cpu-moe-lightweight-numa-tp.md`。本文件以上内容仍用于记录第一版失败实现，
+不能作为新分支的运行说明。

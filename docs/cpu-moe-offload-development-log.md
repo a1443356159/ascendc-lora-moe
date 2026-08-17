@@ -779,3 +779,62 @@ Decode backend 约慢 5.1 倍，未达到验收门槛。Run 2 中 W13、W2、fla
 - 双 packed layout 约使用 2 倍 CPU expert runtime 权重，稳定后再决定保留哪个布局；
 - 本分支停留为可回退实验记录。若以后继续，先用单层 replay 验证 2/4 路 grouped TP、
   粗粒度 node-local GEMV 和轻量 reduction；在 replay 超过 owner-EP 前不再运行完整模型。
+
+## `feature/cpu-moe-lightweight-numa-tp`
+
+### `THIS COMMIT` — `perf(moe): reduce decode NUMA-TP scheduling overhead`
+
+目标：在进入 INT8 CPU expert 权重量化前，用一次受控实验确认第一版 NUMA-TP 的
+`0.77 token/s` 是否主要由过度调度造成。保留 intermediate-dimension NUMA 权重分片
+与 Prefill owner-EP 回退，只重做 M=1 Decode 调度。
+
+主要变化：
+
+- 新增 `VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA`，默认 4、范围 1..64；完整
+  persistent pool 和 Prefill 仍由 `VLLM_ASCEND_CPU_MOE_THREADS` 控制；
+- Decode 每个 NUMA 只唤醒少量 worker，以四列对齐连续静态范围分割 W13/activation/
+  W2，不再使用三组 atomic fetch-add task queues；
+- Gate/Up 与 activation 在同一个 worker 上连续执行，node 内仅在 W2 前保留一次数据
+  依赖 barrier；所有 node 完成 partial output 后只做一次 global barrier；
+- 最终规约暂由一个 worker 完成连续输出写入，避免为实测约 12% 的阶段重新引入多轮
+  同步；后续是否并行化由本轮 GEMV 收益决定；
+- 新 ABI 名为 `cpu_moe_packed_forward_numa_tp_decode_static`，旧 `.so` 会明确要求重编；
+- profile CLI、环境快照和调度指标记录每 NUMA Decode 线程上限；新增配置边界、静态
+  worker cap 和调度指标测试；
+- `docs/cpu-moe-lightweight-numa-tp.md` 记录设计、重编/测试命令和停止条件：若
+  2/4/8 threads/node 中最佳结果不能超过 owner-EP 稳态基线 10%，停止 FP32 NUMA-TP，
+  下一阶段转入 INT8 CPU expert 权重与 kernel。
+
+当前 CPU-only 验证：
+
+```text
+Python compileall：通过
+配置与 NUMA 调度镜像 pytest：通过
+numa_tp_fused_moe.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+```
+
+遵照仓库约束，本轮未重编 optional CPU extension、未加载完整模型、未启动 NPU。
+新 ABI 数值测试和真实 Decode profile 等待用户重编后执行。
+
+用户随后完成扩展重编、CPU 数值测试和两轮真实 NPU3 profile。第一轮使用了与 NPU3
+`26-45` 主线程重叠的旧 CPUSET `0-143,168-191`，Run 2/3 为
+`1.588/1.664 token/s`、`491/454 ms backend/token`；尽管 CPUSET 无效，该结果仍证明
+轻量调度相对第一版 `0.77 token/s` 恢复约 2.1 倍。
+
+第二轮改用排除 NPU3 NUMA block 的 `0-23,48-191`，三轮 Decode 分别为：
+
+```text
+token/s               1.838 / 2.321 / 1.828
+backend/token (ms)     402   / 296   / 408
+minimum weight GB/s    19.0  / 26.3  / 18.6
+```
+
+结果目录为 `20260817T034242Z-p0-in128-out16-r3` 和
+`20260817T035645Z-p0-in128-out16-r3`。修正 CPUSET 后典型值再提高约 10%，但第二轮
+Run 1/2 Prefill 异常慢到约 25/24 秒，Run 2 Decode 不能视为稳定上限；中位数约
+`1.84 token/s`，仍低于 owner-EP 约 `2.9 token/s`。
+
+最终代码复核发现静态范围与 microkernel 不匹配：`I_local=112` 被4个 workers 分成
+四段28列，而 GEMV 快路径为 `1x16`，导致 W13 约43%权重使用 `1x4` tail。下一分支
+只尝试按16列 group 分为 `32+32+32+16`；若仍不能显著提高有效权重带宽，则结束
+FP32 NUMA-TP，进入 INT8 CPU expert kernel。

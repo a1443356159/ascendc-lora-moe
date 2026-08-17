@@ -165,6 +165,7 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
             config.backend,
             detailed_metrics=self.backend_metrics,
             threads=config.threads,
+            decode_threads_per_numa=config.decode_threads_per_numa,
             cpu_set=config.cpu_set,
         )
         self.placement: ExpertPlacement | None = None

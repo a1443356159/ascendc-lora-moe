@@ -176,6 +176,7 @@ def run_worker(args: argparse.Namespace) -> int:
         repeats=args.repeats,
         cpu_backend=args.worker_backend,
         cpu_threads=args.worker_threads,
+        cpu_decode_threads_per_numa=4,
         cpu_cpuset=(args.cpu_cpuset if args.worker_backend == "packed_numa" else None),
         output_root=args.output_root,
         output_dir=None,

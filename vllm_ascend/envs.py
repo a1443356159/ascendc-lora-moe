@@ -128,6 +128,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     # resolves to the configured/process CPU affinity count. Default: 0.
     # Non-sensitive and consulted only during CPU MoE backend construction.
     "VLLM_ASCEND_CPU_MOE_THREADS": lambda: int(os.getenv("VLLM_ASCEND_CPU_MOE_THREADS", "0")),
+    # Active persistent workers per NUMA node for packed_numa_tp M=1 Decode.
+    # Valid range: 1..64. Default: 4. The value is non-sensitive and is read
+    # once when the experimental CPU MoE backend is constructed.
+    "VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA": lambda: int(
+        os.getenv("VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA", "4")
+    ),
     # Explicit Linux CPU-list assigned to packed NUMA backends, for example
     # "0-143,168-191". Empty disables NUMA scheduling. Default: empty.
     # Non-sensitive and read once during CPU MoE backend construction.

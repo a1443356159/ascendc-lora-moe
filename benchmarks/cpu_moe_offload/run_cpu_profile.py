@@ -68,6 +68,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--cpu-threads", type=int, default=20)
     parser.add_argument(
+        "--cpu-decode-threads-per-numa",
+        type=int,
+        default=4,
+        help=(
+            "Active workers per NUMA node for packed_numa_tp M=1 Decode "
+            "(default: 4)."
+        ),
+    )
+    parser.add_argument(
         "--cpu-cpuset",
         help=(
             "Explicit Linux CPU list for packed NUMA backends, for example "
@@ -100,6 +109,11 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.cpu_threads < 0 or args.cpu_threads > 256:
         raise ValueError("cpu-threads must be in [0,256]")
     if (
+        args.cpu_decode_threads_per_numa < 1
+        or args.cpu_decode_threads_per_numa > 64
+    ):
+        raise ValueError("cpu-decode-threads-per-numa must be in [1,64]")
+    if (
         args.cpu_backend in ("packed_numa", "packed_numa_tp")
         and not args.cpu_cpuset
     ):
@@ -116,6 +130,9 @@ def configure_environment(args: argparse.Namespace) -> None:
     os.environ["VLLM_ASCEND_CPU_MOE_OFFLOAD"] = "1"
     os.environ["VLLM_ASCEND_CPU_MOE_BACKEND"] = args.cpu_backend
     os.environ["VLLM_ASCEND_CPU_MOE_THREADS"] = str(args.cpu_threads)
+    os.environ["VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA"] = str(
+        args.cpu_decode_threads_per_numa
+    )
     if args.cpu_cpuset:
         os.environ["VLLM_ASCEND_CPU_MOE_CPUSET"] = args.cpu_cpuset
     else:
@@ -140,6 +157,9 @@ def print_plan(args: argparse.Namespace) -> None:
                 "expert_parallel": False,
                 "cpu_backend": args.cpu_backend,
                 "cpu_threads": args.cpu_threads,
+                "cpu_decode_threads_per_numa": (
+                    args.cpu_decode_threads_per_numa
+                ),
                 "cpu_cpuset": args.cpu_cpuset,
                 "resident_npu_experts": 0,
                 "routing_histogram": False,
@@ -198,6 +218,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_ASCEND_CPU_MOE_OFFLOAD",
         "VLLM_ASCEND_CPU_MOE_BACKEND",
         "VLLM_ASCEND_CPU_MOE_THREADS",
+        "VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA",
         "VLLM_ASCEND_CPU_MOE_CPUSET",
         "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
