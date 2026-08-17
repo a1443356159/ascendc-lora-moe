@@ -1002,3 +1002,32 @@ Qwen3-VL共48层，理论累积上限约`240 ms/token`。这一数字是软件ti
 `yield`指令（非Linux `sched_yield`），并复用同一个CPU-relax helper；不调整GEMV、
 NUMA切片或自旋预算。修复后必须用相同trace验证release tail回到微秒级，再看无trace
 端到端收益。
+
+## 放弃的实验：`fix/cpu-moe-hot-barrier-relax`
+
+### `docs(moe): preserve rejected hot barrier experiment`
+
+实验提交`5caf24fd`曾将Prefill/Decode共用`TeamBarrier`的
+`std::this_thread::yield()`替换为AArch64用户态`yield` busy-poll，并以新ABI强制重编。
+完整失败分支及其结果提交`66d8ff26`保留用于复盘，没有合入当前hybrid-spin基线。
+
+用户在NPU3完成三轮带trace profile，目录为
+`20260817T123923Z-p0-in128-out16-r3`：
+
+```text
+Decode token/s        0.550 / 0.550 / 0.550
+Decode backend/token  1.760 / 1.761 / 1.770 s
+Prefill backend       25.277 / 24.289 / 24.374 s
+最低有效权重带宽     约4.17 GB/s
+```
+
+相对当前hybrid-spin约`1.87 token/s`、`0.40 s backend/token`和`18.9 GB/s`，Decode
+吞吐下降约71%、backend慢约4.4倍。global barrier release tail P50仍为
+`5.025-5.026 ms`，证明移除Linux`sched_yield`没有修复该指标；跨NUMA start fanout P50
+反而由约`1.7 ms`恶化到约`15 ms`。NUMA4-7的W13/W2 P50增至约`14-15/12-16 ms`，
+持续跨NUMA busy-poll破坏了任务启动对齐和memory-bound expert权重带宽。
+
+因此此前“5 ms release tail由`std::this_thread::yield()`直接造成”的判断被实测否定。
+当前分支继续使用`2dccf99a`中的原TeamBarrier和任务间5 ms hybrid-spin。若再次研究barrier，
+只考虑有界轮询加阻塞、WFE/SEV或futex等低一致性流量方案，并先在单层replay验证，禁止
+未经快速门槛直接运行完整模型。
