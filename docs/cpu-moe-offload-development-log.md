@@ -715,3 +715,67 @@ module；14 个 warning 均为环境既有的 `torch.jit.script_method` deprecat
 - 仍是 owner-NUMA 完整 expert 权重，未实现 intermediate-dimension NUMA 切片；
 - 重编后先跑 CPU-only 数值测试和单层 replay，再由用户执行完整
   24/96/168-thread Prefill curve，未满足阶段二门槛时不替换稳定分支。
+
+## `feature/cpu-moe-numa-tp`
+
+### `THIS COMMIT` — `perf(moe): add decode-first NUMA tensor parallelism`
+
+目标：参考 KTransformers 的 NUMA-aware TP，把每个 CPU expert 的 intermediate
+dimension 切到所有选定 NUMA nodes，优先让 Decode `M=1` 使用全机本地内存带宽；
+保留现有 Prefill owner-EP 路径作为独立回退和性能基线。
+
+主要变化：
+
+- 新增实验 backend `packed_numa_tp`，默认关闭，复用现有 CPUSET、线程数、FP32
+  sidecar 和 persistent NUMA executor 配置；
+- 加载时把 W13/W2 分别打包为 node-major intermediate shards，node-local packing
+  workers first-touch 对应物理页，不能整除的尾 shard 明确补零；
+- Decode 按 W13 projection、activation、W2 projection 建立每 NUMA 原子任务队列，
+  所有 nodes 处理同一 top-k experts 的本地 shard，最后按 hidden columns 并行规约
+  partial outputs 和 routing weights；
+- packed GEMV 新增 caller-owned output-range entry，避免 persistent worker 内创建
+  嵌套 OpenMP team；
+- 多 token forward 继续调用当前 `packed_numa` phased owner-EP operator。实验期同时
+  保存 TP/owner 两套 packed 权重，换取 Prefill 与 Decode 变化可单独归因；
+- profile CLI 接受 `packed_numa_tp`，配置、双布局内存成本、构建/测试命令、验收门槛
+  和当前限制记录在 `docs/cpu-moe-numa-tp-implementation.md`；
+- 新增配置、调度镜像、TP shard 重组、尾 padding、FP32/BF16 Decode 正确性以及
+  Prefill 回退测试。
+
+提交前完成的静态和无 NPU 验证：
+
+```text
+Python compileall：通过
+pytest CPU MoE + profile/curve/replay helpers：107 passed，5 skipped，14 warnings
+packed_gemm.cpp、torch_binding.cpp、numa_tp_fused_moe.cpp
+  -fopenmp -Wall -Wextra -Werror -fsyntax-only：通过
+run_cpu_profile.py packed_numa_tp --print-plan：通过
+git diff --check：通过
+```
+
+14 个 warning 均为环境既有 `torch.jit.script_method` deprecation warning；5 个
+skipped 均来自当时尚未重编的新 NUMA-TP operator 用例。随后用户在共享环境中完成
+optional CPU extension 重编、CPU 数值正确性检查，并在 NPU3 上完成真实模型
+128-in/16-out、96-thread、3-repeat profile。端到端输出未损坏，证明权重分片和规约
+数学路径可执行。结果：
+
+```text
+/workspace/lyt/results/cpu-moe-profile/
+  20260817T024348Z-p0-in128-out16-r3/cpu_profile_summary.md
+```
+
+稳态 Run 2/3 Decode 为约 `0.77 token/s`、`1.21 s/backend step`；相同 96-thread
+`packed_numa` owner-EP 基线约为 `2.62 token/s`、`237 ms/backend step`。NUMA-TP
+Decode backend 约慢 5.1 倍，未达到验收门槛。Run 2 中 W13、W2、flat reduction
+分别约占 backend 的 66%、14%、12%，有效 GEMM 仅约 `3.75 GFLOP/s`、最低权重带宽
+约 `7.51 GB/s`。
+
+已知限制与下一步：
+
+- 第一版只优化单 token Decode，多 token continuous-batching Decode 会走 owner path；
+- 7 路 TP 把本模型 `I=768` 切成 `I_local=112`，细粒度 output-range 任务、每阶段
+  原子队列以及 node/global barriers 主导 Decode，当前实现不得设为默认 backend；
+- flat shared-memory reduction 尚未替换为 tree/reduce-scatter，实测约占 backend 12%；
+- 双 packed layout 约使用 2 倍 CPU expert runtime 权重，稳定后再决定保留哪个布局；
+- 本分支停留为可回退实验记录。若以后继续，先用单层 replay 验证 2/4 路 grouped TP、
+  粗粒度 node-local GEMV 和轻量 reduction；在 replay 超过 owner-EP 前不再运行完整模型。

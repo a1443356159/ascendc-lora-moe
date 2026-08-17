@@ -19,6 +19,9 @@ from vllm_ascend.ops.fused_moe.cpu_offload.extension import (
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_tp_backend import (
+    PackedNumaTpCpuMoEBackend,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import (
     TorchReferenceCpuMoEBackend,
 )
@@ -72,6 +75,81 @@ def test_numa_pack_preserves_expert_layout() -> None:
     assert packed.shape == (4, 2, 3, 4)
     for expert in range(4):
         torch.testing.assert_close(packed[expert, 1], weight[expert, 4:8].T)
+
+
+def _require_numa_tp_extension() -> None:
+    missing = [
+        name
+        for name in (
+            "cpu_moe_pack_weights_numa_tp",
+            "cpu_moe_packed_forward_numa_tp_decode",
+        )
+        if not hasattr(torch.ops._C_ascend, name)
+    ]
+    if missing:
+        pytest.skip(f"optional CPU MoE extension is missing NUMA-TP ops: {missing}")
+
+
+def _unpack_rows(packed: torch.Tensor) -> torch.Tensor:
+    return packed.permute(0, 2, 1).reshape(packed.shape[0] * 4, packed.shape[1])
+
+
+def test_numa_tp_pack_preserves_intermediate_shards_and_zero_padding() -> None:
+    _require_numa_tp_extension()
+    cpu_ids, node_offsets, _ = _available_test_cpus()
+    w13 = torch.arange(2 * 24 * 8, dtype=torch.float32).reshape(2, 24, 8)
+    w2 = torch.arange(2 * 8 * 12, dtype=torch.float32).reshape(2, 8, 12)
+
+    packed_w13, packed_w2 = torch.ops._C_ascend.cpu_moe_pack_weights_numa_tp(
+        w13, w2, cpu_ids, node_offsets
+    )
+
+    assert packed_w13.shape == (2, 2, 4, 8, 4)
+    assert packed_w2.shape == (2, 2, 2, 8, 4)
+    node0_w13 = _unpack_rows(packed_w13[0, 0])
+    node1_w13 = _unpack_rows(packed_w13[1, 0])
+    torch.testing.assert_close(node0_w13[:8], w13[0, :8])
+    torch.testing.assert_close(node0_w13[8:], w13[0, 12:20])
+    torch.testing.assert_close(node1_w13[:4], w13[0, 8:12])
+    torch.testing.assert_close(node1_w13[4:8], torch.zeros(4, 8))
+    torch.testing.assert_close(node1_w13[8:12], w13[0, 20:24])
+    torch.testing.assert_close(node1_w13[12:], torch.zeros(4, 8))
+    node1_w2 = _unpack_rows(packed_w2[1, 0])
+    torch.testing.assert_close(node1_w2[:, :4], w2[0, :, 8:12])
+    torch.testing.assert_close(node1_w2[:, 4:], torch.zeros(8, 4))
+
+
+@pytest.mark.parametrize("tokens", [1, 7])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_numa_tp_backend_matches_reference_and_preserves_prefill(
+    tokens: int, dtype: torch.dtype
+) -> None:
+    _require_numa_tp_extension()
+    cpu_ids, _, cpu_set = _available_test_cpus()
+    generator = torch.Generator().manual_seed(100 + tokens)
+    hidden_states = torch.randn(tokens, 128, generator=generator, dtype=dtype)
+    topk_ids = torch.stack(
+        [torch.randperm(8, generator=generator)[:4] for _ in range(tokens)]
+    )
+    topk_weights = torch.softmax(
+        torch.randn(tokens, 4, generator=generator), dim=-1
+    )
+    w13_weight = torch.randn(8, 256, 128, generator=generator)
+    w2_weight = torch.randn(8, 128, 128, generator=generator)
+    expected = TorchReferenceCpuMoEBackend().forward(
+        hidden_states, topk_ids, topk_weights, w13_weight, w2_weight
+    )
+    backend = PackedNumaTpCpuMoEBackend(
+        threads=len(cpu_ids), cpu_set=cpu_set
+    )
+    packed_w13, packed_w2 = backend.prepare_weights(w13_weight, w2_weight)
+
+    actual = backend.forward(
+        hidden_states, topk_ids, topk_weights, packed_w13, packed_w2
+    )
+
+    torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+    assert actual.dtype == dtype
 
 
 @pytest.mark.parametrize(("tokens", "topk"), [(1, 4), (7, 3), (33, 2)])

@@ -181,6 +181,21 @@ def test_enabled_config_accepts_numa_backend_with_explicit_cpu_set(
     assert config.cpu_set == "0-23,48-71"
 
 
+def test_enabled_config_accepts_numa_tp_backend_with_explicit_cpu_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_numa_tp")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(tmp_path))
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_CPUSET", "0-23,48-71")
+
+    config = CpuMoEOffloadConfig.from_env()
+
+    assert config.backend == "packed_numa_tp"
+    assert config.cpu_set == "0-23,48-71"
+
+
 def test_numa_backend_requires_explicit_cpu_set(tmp_path):
     config = CpuMoEOffloadConfig(
         enabled=True,

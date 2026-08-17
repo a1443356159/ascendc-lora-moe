@@ -2,6 +2,12 @@
 
 ## 执行状态（2026-08-16）
 
+2026-08-17：阶段三已在独立分支 `feature/cpu-moe-numa-tp` 开始实现。第一版采用
+Decode-first 双布局：单 token 使用 intermediate-sharded NUMA-TP，多 token继续使用
+当前 owner-EP phased Prefill，以便分别归因。实现和验证命令见
+`docs/cpu-moe-numa-tp-implementation.md`；在真实 Decode profile 达到验收门槛前仍为
+实验 backend。
+
 阶段一完整曲线已经完成。128/512/2048/4096 tokens 下，`packed_numa/24`
 均快于 96/168 线程；同时 `packed_neon/20` 在 128 和 4096 两个端点仍明显快于
 NUMA backend。完整结果位于：

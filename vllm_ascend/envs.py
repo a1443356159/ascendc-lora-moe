@@ -120,14 +120,15 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Whether to offload routed MoE experts to CPU. The MVP is disabled by
     # default, accepts 0 or 1, and is not sensitive.
     "VLLM_ASCEND_CPU_MOE_OFFLOAD": lambda: _parse_boolean_flag("VLLM_ASCEND_CPU_MOE_OFFLOAD", "0"),
-    # CPU MoE backend name. Valid values: torch_reference/packed_neon. The
-    # default is torch_reference, and the value is not sensitive.
+    # CPU MoE backend name. Valid values: torch_reference, packed_neon,
+    # packed_numa, and packed_numa_tp. The default is torch_reference, and the
+    # value is not sensitive.
     "VLLM_ASCEND_CPU_MOE_BACKEND": lambda: os.getenv("VLLM_ASCEND_CPU_MOE_BACKEND", "torch_reference"),
-    # OpenMP threads used by packed_neon expert parallelism. Valid range:
-    # 0..256; 0 resolves to the process CPU affinity count. Default: 0.
+    # CPU worker threads used by packed backends. Valid range: 0..256; 0
+    # resolves to the configured/process CPU affinity count. Default: 0.
     # Non-sensitive and consulted only during CPU MoE backend construction.
     "VLLM_ASCEND_CPU_MOE_THREADS": lambda: int(os.getenv("VLLM_ASCEND_CPU_MOE_THREADS", "0")),
-    # Explicit Linux CPU-list assigned to the packed_numa backend, for example
+    # Explicit Linux CPU-list assigned to packed NUMA backends, for example
     # "0-143,168-191". Empty disables NUMA scheduling. Default: empty.
     # Non-sensitive and read once during CPU MoE backend construction.
     "VLLM_ASCEND_CPU_MOE_CPUSET": lambda: os.getenv(

@@ -810,6 +810,44 @@ void GemvThread(const float* input, const float* packed_weight, float* output,
                     thread_count);
 }
 
+void GemvOutputRange(const float* input, const float* packed_weight,
+                     float* output, int n, int k, int n_begin, int n_end,
+                     const GemmConfig& config) {
+  if (input == nullptr || packed_weight == nullptr || output == nullptr) {
+    throw std::invalid_argument("Output-range GEMV received a null pointer");
+  }
+  ValidateConfig(1, n, k, config);
+  if (n_begin < 0 || n_begin >= n_end || n_end > n ||
+      n_begin % kOutputBlock != 0 || n_end % kOutputBlock != 0) {
+    throw std::invalid_argument(
+        "GEMV output range must be non-empty, in bounds, and aligned to four "
+        "columns");
+  }
+
+  int column = n_begin;
+  while (column < n_end && column % kGemvOutputBlock != 0) {
+    const int block = column / kOutputBlock;
+    GemvKernel1x4(input,
+                  packed_weight + static_cast<std::size_t>(block) * k * 4,
+                  output + column, k);
+    column += kOutputBlock;
+  }
+  while (column + kGemvOutputBlock <= n_end) {
+    const int block = column / kOutputBlock;
+    GemvKernel1x16(input,
+                   packed_weight + static_cast<std::size_t>(block) * k * 4,
+                   output + column, k);
+    column += kGemvOutputBlock;
+  }
+  while (column < n_end) {
+    const int block = column / kOutputBlock;
+    GemvKernel1x4(input,
+                  packed_weight + static_cast<std::size_t>(block) * k * 4,
+                  output + column, k);
+    column += kOutputBlock;
+  }
+}
+
 void PackedGemmThread(const float* packed_input, const float* packed_weight,
                       float* output, int m, int n, int k, int thread_id,
                       int thread_count, const GemmConfig& config) {

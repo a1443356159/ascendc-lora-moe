@@ -408,6 +408,21 @@ persistent executor worker/bind/submission statistics. See
 `docs/cpu-moe-prefill-scheduling-numa-sharding-plan.md` for the current
 scheduler and acceptance details.
 
+### Decode-first NUMA tensor parallel backend
+
+`packed_numa_tp` is an opt-in experiment that shards every expert's
+intermediate dimension across all selected NUMA nodes. Single-token Decode
+reads node-local W13/W2 shards on every node and reduces partial outputs;
+multi-token Prefill retains the proven `packed_numa` phased owner-EP path.
+The first version intentionally keeps both packed layouts, so expect roughly
+twice the packed CPU expert memory and a longer model load.
+
+After rebuilding the optional extension, replace `--cpu-backend packed_numa`
+with `--cpu-backend packed_numa_tp` in the profile command above. Keep the
+model, CPU set, thread count, input/output lengths, and repeats identical for
+the baseline comparison. Detailed architecture, limitations, and acceptance
+criteria are in `docs/cpu-moe-numa-tp-implementation.md`.
+
 Run the default P0 workload (`128` input tokens, `16` forced output tokens):
 
 ```bash

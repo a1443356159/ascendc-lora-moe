@@ -24,6 +24,9 @@ from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_tp_backend import (
+    PackedNumaTpCpuMoEBackend,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.packed_backend import (
     PackedNeonCpuMoEBackend,
 )
@@ -49,6 +52,14 @@ def create_cpu_moe_backend(
         if cpu_set is None:
             raise ValueError("packed_numa requires an explicit CPU set")
         return PackedNumaCpuMoEBackend(
+            threads=threads,
+            cpu_set=cpu_set,
+            detailed_metrics=detailed_metrics,
+        )
+    if name == "packed_numa_tp":
+        if cpu_set is None:
+            raise ValueError("packed_numa_tp requires an explicit CPU set")
+        return PackedNumaTpCpuMoEBackend(
             threads=threads,
             cpu_set=cpu_set,
             detailed_metrics=detailed_metrics,

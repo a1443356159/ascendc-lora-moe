@@ -1,0 +1,127 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+# This file is a part of the vllm-ascend project.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+
+"""Decode-first NUMA tensor-parallel packed CPU MoE backend."""
+
+from __future__ import annotations
+
+import torch
+
+from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
+    BACKEND_TIMING_NAMES,
+    CpuMoEBackendMetrics,
+    describe_numa_tp_decode_schedule,
+    expert_route_counts,
+)
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
+    PackedNumaCpuMoEBackend,
+)
+
+
+class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
+    """Use intermediate-sharded NUMA TP for decode and owner-EP for Prefill."""
+
+    def __init__(
+        self,
+        threads: int,
+        cpu_set: str,
+        detailed_metrics: CpuMoEBackendMetrics | None = None,
+    ) -> None:
+        super().__init__(
+            threads=threads,
+            cpu_set=cpu_set,
+            detailed_metrics=detailed_metrics,
+        )
+        missing_ops = [
+            name
+            for name in (
+                "cpu_moe_pack_weights_numa_tp",
+                "cpu_moe_packed_forward_numa_tp_decode",
+            )
+            if not hasattr(torch.ops._C_ascend, name)
+        ]
+        if missing_ops:
+            raise RuntimeError(
+                "packed_numa_tp requires rebuilding the optional CPU MoE "
+                f"extension; missing operators: {missing_ops}"
+            )
+        self._tp_w13: torch.Tensor | None = None
+        self._tp_w2: torch.Tensor | None = None
+
+    def prepare_weights(
+        self, w13_weight: torch.Tensor, w2_weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cpu_ids = list(self.topology.cpu_ids)
+        node_offsets = list(self.topology.node_offsets)
+        self._tp_w13, self._tp_w2 = (
+            torch.ops._C_ascend.cpu_moe_pack_weights_numa_tp(
+                w13_weight, w2_weight, cpu_ids, node_offsets
+            )
+        )
+        # Keep the proven owner-EP representation for Prefill while the new
+        # NUMA-TP path is measured independently on decode. This intentionally
+        # doubles packed CPU expert storage in the experimental backend.
+        return super().prepare_weights(w13_weight, w2_weight)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        if int(hidden_states.shape[0]) != 1:
+            return super().forward(
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                w13_weight,
+                w2_weight,
+            )
+        if self._tp_w13 is None or self._tp_w2 is None:
+            raise RuntimeError("NUMA-TP weights were not prepared")
+        collect_metrics = self.detailed_metrics.enabled
+        output, timings_ns = (
+            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode(
+                hidden_states.contiguous(),
+                topk_ids.contiguous(),
+                topk_weights.to(dtype=torch.float32).contiguous(),
+                self._tp_w13,
+                self._tp_w2,
+                list(self.topology.cpu_ids),
+                list(self.topology.node_offsets),
+                collect_metrics,
+            )
+        )
+        if collect_metrics:
+            timing_values = timings_ns.tolist()
+            if len(timing_values) != len(BACKEND_TIMING_NAMES):
+                raise RuntimeError(
+                    "NUMA-TP timing schema does not match the Python collector"
+                )
+            route_counts = expert_route_counts(
+                topk_ids, int(self._tp_w13.shape[1])
+            )
+            self.detailed_metrics.record(
+                tokens=1,
+                routed_slots=int(topk_ids.numel()),
+                active_experts=sum(value > 0 for value in route_counts),
+                expert_token_counts=route_counts,
+                scheduler_observation=describe_numa_tp_decode_schedule(
+                    route_counts,
+                    self.topology.threads_per_node,
+                    hidden_size=int(hidden_states.shape[1]),
+                    local_intermediate_size=int(self._tp_w2.shape[3]),
+                ),
+                timings_ms={
+                    name: value / 1_000_000
+                    for name, value in zip(
+                        BACKEND_TIMING_NAMES, timing_values, strict=True
+                    )
+                },
+            )
+        return output

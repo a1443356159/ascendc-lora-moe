@@ -63,6 +63,12 @@ void PackInputThread(const float* input, float* packed_input, int m, int k,
 void GemvThread(const float* input, const float* packed_weight, float* output,
                 int n, int k, int thread_id, int thread_count,
                 const GemmConfig& config = {});
+// Compute one four-column-aligned output range of an M=1 projection. This is
+// the task-level entry used by NUMA-local queues; it never creates a nested
+// OpenMP team.
+void GemvOutputRange(const float* input, const float* packed_weight,
+                     float* output, int n, int k, int n_begin, int n_end,
+                     const GemmConfig& config = {});
 void PackedGemmThread(const float* packed_input, const float* packed_weight,
                       float* output, int m, int n, int k, int thread_id,
                       int thread_count, const GemmConfig& config = {});

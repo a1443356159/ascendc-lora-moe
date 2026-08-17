@@ -58,14 +58,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
         "--cpu-backend",
-        choices=("torch_reference", "packed_neon", "packed_numa"),
+        choices=(
+            "torch_reference",
+            "packed_neon",
+            "packed_numa",
+            "packed_numa_tp",
+        ),
         default="torch_reference",
     )
     parser.add_argument("--cpu-threads", type=int, default=20)
     parser.add_argument(
         "--cpu-cpuset",
         help=(
-            "Explicit Linux CPU list for packed_numa, for example "
+            "Explicit Linux CPU list for packed NUMA backends, for example "
             "0-143,168-191"
         ),
     )
@@ -94,8 +99,11 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("warmup-runs must be non-negative")
     if args.cpu_threads < 0 or args.cpu_threads > 256:
         raise ValueError("cpu-threads must be in [0,256]")
-    if args.cpu_backend == "packed_numa" and not args.cpu_cpuset:
-        raise ValueError("packed_numa requires --cpu-cpuset")
+    if (
+        args.cpu_backend in ("packed_numa", "packed_numa_tp")
+        and not args.cpu_cpuset
+    ):
+        raise ValueError(f"{args.cpu_backend} requires --cpu-cpuset")
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
 

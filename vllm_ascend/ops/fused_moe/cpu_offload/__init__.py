@@ -23,6 +23,9 @@ from vllm_ascend.ops.fused_moe.cpu_offload.factory import create_cpu_moe_backend
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_tp_backend import (
+    PackedNumaTpCpuMoEBackend,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.packed_backend import (
     PackedNeonCpuMoEBackend,
 )
@@ -38,5 +41,6 @@ __all__ = [
     "TorchReferenceCpuMoEBackend",
     "PackedNeonCpuMoEBackend",
     "PackedNumaCpuMoEBackend",
+    "PackedNumaTpCpuMoEBackend",
     "create_cpu_moe_backend",
 ]

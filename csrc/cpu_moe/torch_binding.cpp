@@ -13,8 +13,10 @@
 #include <pybind11/pybind11.h>
 #include <torch/library.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <tuple>
 #include <vector>
 
 namespace vllm_ascend::cpu_moe {
@@ -161,6 +163,154 @@ at::Tensor PackWeightNuma(const at::Tensor& weight,
   return packed;
 }
 
+std::tuple<at::Tensor, at::Tensor> PackWeightsNumaTp(
+    const at::Tensor& w13_weight, const at::Tensor& w2_weight,
+    at::IntArrayRef cpu_ids, at::IntArrayRef node_offsets) {
+  CheckCpuFloatContiguous(w13_weight, "w13_weight");
+  CheckCpuFloatContiguous(w2_weight, "w2_weight");
+  TORCH_CHECK(w13_weight.dim() == 3 && w2_weight.dim() == 3,
+              "NUMA-TP weights must have [E,2I,H] and [E,H,I] shapes");
+  const NumaThreadTopology topology =
+      BuildNumaThreadTopology(cpu_ids.vec(), node_offsets.vec());
+  const int64_t experts = w13_weight.size(0);
+  const int64_t gate_up = w13_weight.size(1);
+  const int64_t hidden = w13_weight.size(2);
+  TORCH_CHECK(gate_up > 0 && gate_up % 2 == 0,
+              "NUMA-TP W13 output dimension must be positive and even");
+  const int64_t intermediate = gate_up / 2;
+  TORCH_CHECK(experts > 0 && hidden > 0 && intermediate > 0,
+              "NUMA-TP weight dimensions must be positive");
+  TORCH_CHECK(w2_weight.size(0) == experts &&
+                  w2_weight.size(1) == hidden &&
+                  w2_weight.size(2) == intermediate,
+              "NUMA-TP W2 shape must match W13");
+  TORCH_CHECK(experts <= INT32_MAX && hidden <= INT32_MAX &&
+                  intermediate <= INT32_MAX,
+              "NUMA-TP weight dimensions exceed the packed kernel range");
+
+  const int64_t nodes = topology.NodeCount();
+  const int64_t local_intermediate =
+      ((intermediate + nodes - 1) / nodes +
+       qwen3_moe_gemm::kOutputBlock - 1) /
+      qwen3_moe_gemm::kOutputBlock * qwen3_moe_gemm::kOutputBlock;
+  TORCH_CHECK(local_intermediate > 0 &&
+                  (nodes - 1) * local_intermediate < intermediate,
+              "NUMA-TP topology creates an empty intermediate shard");
+  TORCH_CHECK(hidden % qwen3_moe_gemm::kOutputBlock == 0,
+              "NUMA-TP hidden size must be divisible by four");
+
+  at::Tensor packed_w13 = at::empty(
+      {nodes, experts, 2 * local_intermediate /
+                            qwen3_moe_gemm::kOutputBlock,
+       hidden, qwen3_moe_gemm::kOutputBlock},
+      w13_weight.options());
+  at::Tensor packed_w2 = at::empty(
+      {nodes, experts, hidden / qwen3_moe_gemm::kOutputBlock,
+       local_intermediate, qwen3_moe_gemm::kOutputBlock},
+      w2_weight.options());
+  DropPagesForFirstTouch(packed_w13.data_ptr(), packed_w13.nbytes());
+  DropPagesForFirstTouch(packed_w2.data_ptr(), packed_w2.nbytes());
+
+  const float* source_w13 = w13_weight.data_ptr<float>();
+  const float* source_w2 = w2_weight.data_ptr<float>();
+  float* destination_w13 = packed_w13.data_ptr<float>();
+  float* destination_w2 = packed_w2.data_ptr<float>();
+  const int64_t local_gate_up = 2 * local_intermediate;
+  const int64_t w13_blocks = local_gate_up / qwen3_moe_gemm::kOutputBlock;
+  const int64_t w2_blocks = hidden / qwen3_moe_gemm::kOutputBlock;
+  const int64_t w13_node_stride = experts * local_gate_up * hidden;
+  const int64_t w2_node_stride = experts * hidden * local_intermediate;
+  std::atomic<int> affinity_error{0};
+  std::atomic<int> team_size_error{0};
+  const int previous_dynamic = omp_get_dynamic();
+  omp_set_dynamic(0);
+
+#pragma omp parallel num_threads(topology.ThreadCount())
+  {
+    const int thread = omp_get_thread_num();
+    if (omp_get_num_threads() != topology.ThreadCount()) {
+      team_size_error.store(1, std::memory_order_relaxed);
+    } else {
+      cpu_set_t original_affinity;
+      const int bind_error = BindCurrentThread(topology.cpu_ids[thread],
+                                               &original_affinity);
+      RecordFirstError(&affinity_error, bind_error);
+      const int node = topology.thread_nodes[thread];
+      const int local_rank = topology.thread_local_ranks[thread];
+      const int node_threads = topology.NodeThreads(node);
+      const int64_t shard_begin = node * local_intermediate;
+      const int64_t shard_length =
+          std::min(local_intermediate, intermediate - shard_begin);
+
+      for (int64_t task = local_rank; task < experts * w13_blocks;
+           task += node_threads) {
+        const int64_t expert = task / w13_blocks;
+        const int64_t block = task % w13_blocks;
+        float* block_destination =
+            destination_w13 + node * w13_node_stride +
+            (expert * w13_blocks + block) * hidden *
+                qwen3_moe_gemm::kOutputBlock;
+        for (int64_t inner = 0; inner < hidden; ++inner) {
+          for (int64_t lane = 0; lane < qwen3_moe_gemm::kOutputBlock;
+               ++lane) {
+            const int64_t local_output =
+                block * qwen3_moe_gemm::kOutputBlock + lane;
+            const bool up_projection = local_output >= local_intermediate;
+            const int64_t shard_output =
+                up_projection ? local_output - local_intermediate
+                              : local_output;
+            float value = 0.0F;
+            if (shard_output < shard_length) {
+              const int64_t source_output =
+                  (up_projection ? intermediate : 0) + shard_begin +
+                  shard_output;
+              value = source_w13[(expert * gate_up + source_output) * hidden +
+                                 inner];
+            }
+            block_destination[inner * qwen3_moe_gemm::kOutputBlock + lane] =
+                value;
+          }
+        }
+      }
+
+      for (int64_t task = local_rank; task < experts * w2_blocks;
+           task += node_threads) {
+        const int64_t expert = task / w2_blocks;
+        const int64_t block = task % w2_blocks;
+        float* block_destination =
+            destination_w2 + node * w2_node_stride +
+            (expert * w2_blocks + block) * local_intermediate *
+                qwen3_moe_gemm::kOutputBlock;
+        for (int64_t inner = 0; inner < local_intermediate; ++inner) {
+          for (int64_t lane = 0; lane < qwen3_moe_gemm::kOutputBlock;
+               ++lane) {
+            float value = 0.0F;
+            if (inner < shard_length) {
+              const int64_t output =
+                  block * qwen3_moe_gemm::kOutputBlock + lane;
+              value = source_w2[(expert * hidden + output) * intermediate +
+                                shard_begin + inner];
+            }
+            block_destination[inner * qwen3_moe_gemm::kOutputBlock + lane] =
+                value;
+          }
+        }
+      }
+      if (bind_error == 0) {
+        RecordFirstError(&affinity_error,
+                         RestoreCurrentThread(original_affinity));
+      }
+    }
+  }
+  omp_set_dynamic(previous_dynamic);
+  TORCH_CHECK(team_size_error.load() == 0,
+              "OpenMP did not create the requested NUMA-TP packing team");
+  TORCH_CHECK(affinity_error.load() == 0,
+              "Unable to bind/restore NUMA-TP packing threads: errno=",
+              affinity_error.load());
+  return {packed_w13, packed_w2};
+}
+
 at::Tensor PackedGemm(const at::Tensor& input,
                       const at::Tensor& packed_weight, int64_t threads) {
   CheckCpuFloatContiguous(input, "input");
@@ -203,6 +353,9 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
       "cpu_moe_pack_weight_numa(Tensor weight, int[] cpu_ids, "
       "int[] node_offsets) -> Tensor");
   ops.def(
+      "cpu_moe_pack_weights_numa_tp(Tensor w13_weight, Tensor w2_weight, "
+      "int[] cpu_ids, int[] node_offsets) -> (Tensor, Tensor)");
+  ops.def(
       "cpu_moe_packed_gemm(Tensor input, Tensor packed_weight, int threads=1) "
       "-> Tensor");
 }
@@ -211,6 +364,8 @@ TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
   ops.impl("cpu_moe_pack_weight", &vllm_ascend::cpu_moe::PackWeight);
   ops.impl("cpu_moe_pack_weight_numa",
            &vllm_ascend::cpu_moe::PackWeightNuma);
+  ops.impl("cpu_moe_pack_weights_numa_tp",
+           &vllm_ascend::cpu_moe::PackWeightsNumaTp);
   ops.impl("cpu_moe_packed_gemm", &vllm_ascend::cpu_moe::PackedGemm);
 }
 

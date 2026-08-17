@@ -25,10 +25,12 @@ from vllm_ascend import envs
 TORCH_REFERENCE_BACKEND = "torch_reference"
 PACKED_NEON_BACKEND = "packed_neon"
 PACKED_NUMA_BACKEND = "packed_numa"
+PACKED_NUMA_TP_BACKEND = "packed_numa_tp"
 SUPPORTED_BACKENDS = (
     TORCH_REFERENCE_BACKEND,
     PACKED_NEON_BACKEND,
     PACKED_NUMA_BACKEND,
+    PACKED_NUMA_TP_BACKEND,
 )
 
 
@@ -89,15 +91,19 @@ class CpuMoEOffloadConfig:
                 f"CPU MoE threads must be in [0,256], got {self.threads}"
             )
         if (
-            self.backend in (PACKED_NEON_BACKEND, PACKED_NUMA_BACKEND)
+            self.backend
+            in (PACKED_NEON_BACKEND, PACKED_NUMA_BACKEND, PACKED_NUMA_TP_BACKEND)
             and self.fp32_weights_path is None
         ):
             raise ValueError(
                 f"CPU MoE backend={self.backend!r} requires "
                 "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH"
             )
-        if self.backend == PACKED_NUMA_BACKEND and self.cpu_set is None:
+        if (
+            self.backend in (PACKED_NUMA_BACKEND, PACKED_NUMA_TP_BACKEND)
+            and self.cpu_set is None
+        ):
             raise ValueError(
-                "CPU MoE backend='packed_numa' requires "
+                f"CPU MoE backend={self.backend!r} requires "
                 "VLLM_ASCEND_CPU_MOE_CPUSET"
             )
