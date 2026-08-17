@@ -838,3 +838,36 @@ Run 1/2 Prefill 异常慢到约 25/24 秒，Run 2 Decode 不能视为稳定上�
 四段28列，而 GEMV 快路径为 `1x16`，导致 W13 约43%权重使用 `1x4` tail。下一分支
 只尝试按16列 group 分为 `32+32+32+16`；若仍不能显著提高有效权重带宽，则结束
 FP32 NUMA-TP，进入 INT8 CPU expert kernel。
+
+## `feature/cpu-moe-numa-tp-microkernel-aligned`
+
+### `THIS COMMIT` — `perf(moe): align NUMA-TP decode ranges to GEMV kernels`
+
+目标：只验证轻量 NUMA-TP 的28列 worker ranges 是否因破坏 `1x16` GEMV 快路径而
+限制聚合带宽，不同时修改线程数、NUMA 权重布局、同步或规约。
+
+主要变化：
+
+- 将 `kGemvOutputBlock=16` 提升为 packed GEMM 公共常量；
+- C++ 静态调度按16列 group 做 quotient/remainder 分配，Qwen 的112列严格得到
+  `32+32+32+16`，不再是四段28列；
+- active worker cap 同样按16列 groups 计算，窄 shape 不产生空 worker；
+- Python 调度镜像新增连续 range helper，测试112列 W13、2048列 W2 和单一尾 group；
+- operator ABI 更新为 `cpu_moe_packed_forward_numa_tp_decode_aligned`，确保用户重编；
+- 专项设计、构建/profile 命令和停止条件记录在
+  `docs/cpu-moe-numa-tp-microkernel-aligned.md`。
+
+真实 profile 尚未执行；本分支只允许先重编 optional CPU extension并完成 CPU 数值测试，
+随后使用 NPU3 正确 CPUSET `0-23,48-191` 跑一个4 threads/node 对照点。
+
+用户随后完成 CPU 数值测试和真实 profile，结果目录为
+`20260817T042017Z-p0-in128-out16-r3`：三轮 Decode 分别为
+`1.630/1.897/1.930 token/s`，backend 为 `473/388/377 ms/token`，最低有效权重带宽为
+`16.0/19.7/20.4 GB/s`。相对上一版中位数只改善约3%到4%，远低于 owner-EP；
+`1x4` tail 不是带宽不足的主因。
+
+Prefill Run 1/2 再次异常慢到约29/25秒，Run 3恢复到约4.5秒。由于本分支完全不修改
+Prefill，该波动指向 NUMA 页面放置、node straggler 或外部资源争抢。现有 C++ 虽临时
+保存每 worker W13/W2 时间，最终只输出全局最大值，不能再支持可靠根因判断。下一阶段
+先实现低扰动 per-worker phase timeline 和 per-NUMA barrier/placement 诊断，不继续
+依据推算带宽盲调 kernel。

@@ -82,7 +82,7 @@ def _require_numa_tp_extension() -> None:
         name
         for name in (
             "cpu_moe_pack_weights_numa_tp",
-            "cpu_moe_packed_forward_numa_tp_decode_static",
+            "cpu_moe_packed_forward_numa_tp_decode_aligned",
         )
         if not hasattr(torch.ops._C_ascend, name)
     ]

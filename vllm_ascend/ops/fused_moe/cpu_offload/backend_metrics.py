@@ -59,6 +59,7 @@ ROUTING_DISTRIBUTION_NAMES = (
 )
 
 _PROJECTION_TASK_COLUMNS = 96
+_GEMV_OUTPUT_COLUMNS = 16
 
 
 @dataclass
@@ -387,7 +388,8 @@ def describe_numa_tp_decode_schedule(
         min(
             int(node_threads),
             decode_threads_per_numa,
-            max(1, local_intermediate_size // 4),
+            math.ceil(local_intermediate_size / _GEMV_OUTPUT_COLUMNS),
+            math.ceil(hidden_size / _GEMV_OUTPUT_COLUMNS),
         )
         for node_threads in threads_per_node
     ]
@@ -399,6 +401,27 @@ def describe_numa_tp_decode_schedule(
         "scheduler_active_threads": active_threads,
         "scheduler_waves": [1 if routed_slots else 0 for _ in threads_per_node],
     }
+
+
+def numa_tp_static_output_ranges(width: int, threads: int) -> list[tuple[int, int]]:
+    """Mirror the C++ GEMV-group-aware contiguous output partition."""
+    if width <= 0 or width % 4:
+        raise ValueError("NUMA-TP output width must be positive and divisible by 4")
+    groups = math.ceil(width / _GEMV_OUTPUT_COLUMNS)
+    if threads <= 0 or threads > groups:
+        raise ValueError("NUMA-TP threads must fit non-empty GEMV output groups")
+    groups_per_thread, remainder = divmod(groups, threads)
+    ranges = []
+    for rank in range(threads):
+        begin_group = rank * groups_per_thread + min(rank, remainder)
+        group_count = groups_per_thread + int(rank < remainder)
+        ranges.append(
+            (
+                begin_group * _GEMV_OUTPUT_COLUMNS,
+                min(width, (begin_group + group_count) * _GEMV_OUTPUT_COLUMNS),
+            )
+        )
+    return ranges
 
 
 def _projection_shard_count(width: int, node_threads: int) -> int:

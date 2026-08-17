@@ -8,6 +8,7 @@ import pytest
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     describe_numa_tp_decode_schedule,
     describe_owner_numa_schedule,
+    numa_tp_static_output_ranges,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
@@ -158,7 +159,7 @@ def test_numa_tp_decode_schedule_uses_every_node() -> None:
     assert observation["scheduler_waves"] == [1, 1]
 
 
-def test_numa_tp_decode_schedule_caps_workers_to_local_output_blocks() -> None:
+def test_numa_tp_decode_schedule_caps_workers_to_gemv_output_groups() -> None:
     observation = describe_numa_tp_decode_schedule(
         [1],
         [24, 24],
@@ -167,9 +168,28 @@ def test_numa_tp_decode_schedule_caps_workers_to_local_output_blocks() -> None:
         decode_threads_per_numa=4,
     )
 
-    assert observation["scheduler_team_size"] == [2, 2]
-    assert observation["scheduler_active_threads"] == [2, 2]
+    assert observation["scheduler_team_size"] == [1, 1]
+    assert observation["scheduler_active_threads"] == [1, 1]
     assert observation["scheduler_waves"] == [1, 1]
+
+
+def test_numa_tp_static_ranges_preserve_wide_gemv_groups() -> None:
+    assert numa_tp_static_output_ranges(112, 4) == [
+        (0, 32),
+        (32, 64),
+        (64, 96),
+        (96, 112),
+    ]
+    assert numa_tp_static_output_ranges(2048, 4) == [
+        (0, 512),
+        (512, 1024),
+        (1024, 1536),
+        (1536, 2048),
+    ]
+
+
+def test_numa_tp_static_ranges_keep_one_aligned_tail() -> None:
+    assert numa_tp_static_output_ranges(20, 2) == [(0, 16), (16, 20)]
 
 
 def test_cpp_node_metrics_reject_scheduler_drift() -> None:

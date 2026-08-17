@@ -21,7 +21,6 @@ namespace {
 constexpr int kTinyMThreshold = 32;
 constexpr int kNPartition = 32;
 constexpr int kThreadNQuantum = kOutputBlock;
-constexpr int kGemvOutputBlock = 16;
 
 struct Blocking {
   int mc;

@@ -12,6 +12,7 @@
 namespace qwen3_moe_gemm {
 
 constexpr int kOutputBlock = 4;
+constexpr int kGemvOutputBlock = 16;
 
 struct GemmConfig {
   int threads = 20;

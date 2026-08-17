@@ -55,10 +55,20 @@ std::pair<int, int> StaticOutputRange(int width, int rank, int threads) {
               "aligned");
   TORCH_CHECK(rank >= 0 && rank < threads,
               "NUMA-TP static worker rank is outside its team");
-  const int blocks = width / qwen3_moe_gemm::kOutputBlock;
-  const int begin = blocks * rank / threads * qwen3_moe_gemm::kOutputBlock;
-  const int end =
-      blocks * (rank + 1) / threads * qwen3_moe_gemm::kOutputBlock;
+  const int groups =
+      (width + qwen3_moe_gemm::kGemvOutputBlock - 1) /
+      qwen3_moe_gemm::kGemvOutputBlock;
+  TORCH_CHECK(threads <= groups,
+              "NUMA-TP static worker count exceeds GEMV output groups");
+  const int groups_per_thread = groups / threads;
+  const int remainder = groups % threads;
+  const int begin_group =
+      rank * groups_per_thread + std::min(rank, remainder);
+  const int group_count = groups_per_thread + (rank < remainder ? 1 : 0);
+  const int begin = begin_group * qwen3_moe_gemm::kGemvOutputBlock;
+  const int end = std::min(
+      width,
+      (begin_group + group_count) * qwen3_moe_gemm::kGemvOutputBlock);
   TORCH_CHECK(begin < end, "NUMA-TP static worker received an empty range");
   return {begin, end};
 }
@@ -176,13 +186,17 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
   auto node_barriers = std::make_unique<TeamBarrier[]>(nodes);
   std::vector<int> active_threads(nodes);
   std::vector<int> active_thread_offsets(nodes + 1, 0);
-  const int local_output_blocks =
-      local_intermediate / qwen3_moe_gemm::kOutputBlock;
+  const int local_output_groups =
+      (local_intermediate + qwen3_moe_gemm::kGemvOutputBlock - 1) /
+      qwen3_moe_gemm::kGemvOutputBlock;
+  const int hidden_output_groups =
+      (hidden + qwen3_moe_gemm::kGemvOutputBlock - 1) /
+      qwen3_moe_gemm::kGemvOutputBlock;
   for (int node = 0; node < nodes; ++node) {
     active_threads[node] =
         std::min({topology.NodeThreads(node),
                   static_cast<int>(decode_threads_per_numa),
-                  local_output_blocks});
+                  local_output_groups, hidden_output_groups});
     active_thread_offsets[node + 1] =
         active_thread_offsets[node] + active_threads[node];
   }
@@ -336,7 +350,7 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def(
-      "cpu_moe_packed_forward_numa_tp_decode_static(Tensor hidden_states, "
+      "cpu_moe_packed_forward_numa_tp_decode_aligned(Tensor hidden_states, "
       "Tensor topk_ids, Tensor topk_weights, Tensor packed_w13, "
       "Tensor packed_w2, int[] cpu_ids, int[] node_offsets, "
       "int decode_threads_per_numa=4, bool collect_metrics=False) -> "
@@ -344,6 +358,6 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
-  ops.impl("cpu_moe_packed_forward_numa_tp_decode_static",
+  ops.impl("cpu_moe_packed_forward_numa_tp_decode_aligned",
            &vllm_ascend::cpu_moe::PackedNumaTpDecodeFusedMoE);
 }

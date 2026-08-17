@@ -161,4 +161,6 @@ workers 分成 `28+28+28+28`，而 Decode 快路径是 `1x16` microkernel。每�
 
 下一轮只验证一个收敛假设：按16列 microkernel group 静态分配为
 `32+32+32+16`，消除 W13 `1x4` tail。若有效权重带宽和稳定 Decode 仍不能超过
-owner-EP，则结束 FP32 NUMA-TP 并转入 INT8。
+owner-EP，则结束 FP32 NUMA-TP 并转入 INT8。该实验在
+`feature/cpu-moe-numa-tp-microkernel-aligned` 分支继续，详见
+`docs/cpu-moe-numa-tp-microkernel-aligned.md`。

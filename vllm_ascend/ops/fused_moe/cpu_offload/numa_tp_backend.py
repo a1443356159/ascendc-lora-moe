@@ -40,7 +40,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             name
             for name in (
                 "cpu_moe_pack_weights_numa_tp",
-                "cpu_moe_packed_forward_numa_tp_decode_static",
+                "cpu_moe_packed_forward_numa_tp_decode_aligned",
             )
             if not hasattr(torch.ops._C_ascend, name)
         ]
@@ -93,7 +93,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             raise RuntimeError("NUMA-TP weights were not prepared")
         collect_metrics = self.detailed_metrics.enabled
         output, timings_ns = (
-            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_static(
+            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_aligned(
                 hidden_states.contiguous(),
                 topk_ids.contiguous(),
                 topk_weights.to(dtype=torch.float32).contiguous(),
