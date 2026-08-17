@@ -82,7 +82,7 @@ def _require_numa_tp_extension() -> None:
         name
         for name in (
             "cpu_moe_pack_weights_numa_tp",
-            "cpu_moe_packed_forward_numa_tp_decode_worker_trace",
+            "cpu_moe_packed_forward_numa_tp_decode_hybrid_spin",
         )
         if not hasattr(torch.ops._C_ascend, name)
     ]
@@ -121,8 +121,9 @@ def test_numa_tp_pack_preserves_intermediate_shards_and_zero_padding() -> None:
 
 @pytest.mark.parametrize("tokens", [1, 7])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("decode_spin_us", [0, 5000])
 def test_numa_tp_backend_matches_reference_and_preserves_prefill(
-    tokens: int, dtype: torch.dtype
+    tokens: int, dtype: torch.dtype, decode_spin_us: int
 ) -> None:
     _require_numa_tp_extension()
     cpu_ids, _, cpu_set = _available_test_cpus()
@@ -140,7 +141,10 @@ def test_numa_tp_backend_matches_reference_and_preserves_prefill(
         hidden_states, topk_ids, topk_weights, w13_weight, w2_weight
     )
     backend = PackedNumaTpCpuMoEBackend(
-        threads=len(cpu_ids), cpu_set=cpu_set, decode_threads_per_numa=1
+        threads=len(cpu_ids),
+        cpu_set=cpu_set,
+        decode_threads_per_numa=1,
+        decode_spin_us=decode_spin_us,
     )
     packed_w13, packed_w2 = backend.prepare_weights(w13_weight, w2_weight)
 

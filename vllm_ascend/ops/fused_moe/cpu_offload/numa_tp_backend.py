@@ -16,6 +16,10 @@ from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     describe_numa_tp_decode_schedule,
     expert_route_counts,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.config import (
+    DEFAULT_DECODE_SPIN_US,
+    MAX_DECODE_SPIN_US,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
@@ -29,6 +33,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         threads: int,
         cpu_set: str,
         decode_threads_per_numa: int = 4,
+        decode_spin_us: int = DEFAULT_DECODE_SPIN_US,
         detailed_metrics: CpuMoEBackendMetrics | None = None,
     ) -> None:
         super().__init__(
@@ -40,7 +45,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             name
             for name in (
                 "cpu_moe_pack_weights_numa_tp",
-                "cpu_moe_packed_forward_numa_tp_decode_worker_trace",
+                "cpu_moe_packed_forward_numa_tp_decode_hybrid_spin",
             )
             if not hasattr(torch.ops._C_ascend, name)
         ]
@@ -55,6 +60,12 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 f"{decode_threads_per_numa}"
             )
         self.decode_threads_per_numa = decode_threads_per_numa
+        if decode_spin_us < 0 or decode_spin_us > MAX_DECODE_SPIN_US:
+            raise ValueError(
+                "decode_spin_us must be in "
+                f"[0,{MAX_DECODE_SPIN_US}], got {decode_spin_us}"
+            )
+        self.decode_spin_us = decode_spin_us
         self._tp_w13: torch.Tensor | None = None
         self._tp_w2: torch.Tensor | None = None
 
@@ -93,7 +104,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             raise RuntimeError("NUMA-TP weights were not prepared")
         collect_metrics = self.detailed_metrics.enabled
         output, timings_ns, worker_trace = (
-            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_worker_trace(
+            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_hybrid_spin(
                 hidden_states.contiguous(),
                 topk_ids.contiguous(),
                 topk_weights.to(dtype=torch.float32).contiguous(),
@@ -102,6 +113,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 list(self.topology.cpu_ids),
                 list(self.topology.node_offsets),
                 self.decode_threads_per_numa,
+                self.decode_spin_us,
                 collect_metrics,
                 self.detailed_metrics.worker_trace_enabled,
             )

@@ -32,6 +32,8 @@ SUPPORTED_BACKENDS = (
     PACKED_NUMA_BACKEND,
     PACKED_NUMA_TP_BACKEND,
 )
+DEFAULT_DECODE_SPIN_US = 5_000
+MAX_DECODE_SPIN_US = 50_000
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ class CpuMoEOffloadConfig:
     fp32_weights_path: str | None = None
     threads: int = 0
     decode_threads_per_numa: int = 4
+    decode_spin_us: int = DEFAULT_DECODE_SPIN_US
     cpu_set: str | None = None
 
     @classmethod
@@ -70,6 +73,7 @@ class CpuMoEOffloadConfig:
             decode_threads_per_numa=(
                 envs.VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA
             ),
+            decode_spin_us=envs.VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US,
             cpu_set=envs.VLLM_ASCEND_CPU_MOE_CPUSET.strip() or None,
         )
         config.validate_mvp()
@@ -100,6 +104,12 @@ class CpuMoEOffloadConfig:
             raise ValueError(
                 "CPU MoE decode threads per NUMA must be in [1,64], got "
                 f"{self.decode_threads_per_numa}"
+            )
+        if self.decode_spin_us < 0 or self.decode_spin_us > MAX_DECODE_SPIN_US:
+            raise ValueError(
+                "CPU MoE decode spin budget must be in "
+                f"[0,{MAX_DECODE_SPIN_US}] us, got "
+                f"{self.decode_spin_us}"
             )
         if self.worker_trace and self.backend != PACKED_NUMA_TP_BACKEND:
             raise ValueError(

@@ -925,3 +925,45 @@ NUMA7一旦启动，critical W13 compute通常只需约`1.2-1.35 ms`，证明它
 `416/449/412 ms/token`；相对上一轮无trace中位数约有8%扰动，因此headline吞吐仍以
 无trace结果为准。下一分支参考KTransformers WorkerPool的混合等待思路，只让28个
 Decode活跃worker在层间短时轮询共享generation，超时后再进入睡眠。
+
+## `feature/cpu-moe-hybrid-spin-executor`
+
+### `THIS COMMIT` — `perf(moe): keep decode NUMA workers hot between layers`
+
+目标：解决timeline已经确认的Decode worker逐个唤醒和跨NUMA启动拖尾，不再在证据指向
+调度开销时继续盲调GEMV。参考KTransformers持久worker“先轮询任务状态、长时间空闲再
+休眠”的思想，但根据本机约`3.74 ms`的同token层间隔使用保守的`5 ms`默认预算，而非
+照搬其约`50 ms`等待窗口。
+
+主要变化：
+
+- `PersistentNumaExecutor`用原子任务指针、generation、parked和stop发布工作；热worker
+  完成一层后轮询generation，命中下一层时不进入futex；
+- 自旋超时后仍进入condition variable。worker先发布parked并复查generation，提交者仅在
+  cold parked路径获取对应park mutex并通知，避免“检查后、真正睡眠前”的丢唤醒；
+- 只有上次实际参与`packed_numa_tp` Decode的worker短时自旋，当前典型配置最多28个；
+  owner-EP Prefill继续以0预算调用，行为不变；
+- 新增非敏感环境变量`VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US`，默认`5000`、合法范围
+  `0..50000`微秒，`0`作为旧sleep-after-each-layer行为的A/B基线；
+- 新operator ABI为`cpu_moe_packed_forward_numa_tp_decode_hybrid_spin`，防止未重编的旧
+  extension静默忽略自旋配置；
+- `run_cpu_profile.py`新增`--cpu-decode-spin-us`，并将参数写入print-plan、environment和
+  argument快照；
+- CPU数值测试同时覆盖`spin_us=0/5000`，配置测试覆盖边界值和非法值；
+- 详细设计、资源代价、A/B步骤与10%停止门槛记录在
+  `docs/cpu-moe-hybrid-spin-executor.md`。
+
+当前无NPU验证：
+
+```text
+CPU MoE与benchmark helper：122 passed，10 skipped，14 warnings
+persistent_numa_pool.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+numa_tp_fused_moe.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+Python compileall与packed_numa_tp --print-plan：通过
+git diff --check：通过
+```
+
+10个skip中的NUMA-TP新ABI数值测试按设计等待optional CPU extension重编；14个warning均
+为环境既有`torch.jit.script_method`弃用提示。本轮遵照仓库约束，没有重编extension、
+没有启动NPU。下一步由用户重编后先跑CPU数值正确性，再在NPU3分别以`spin_us=0`和
+`5000`做无trace三轮profile；若性能改善后再开一轮worker trace验证启动扇出是否下降。

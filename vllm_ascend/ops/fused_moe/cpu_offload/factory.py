@@ -21,6 +21,7 @@ from vllm_ascend.ops.fused_moe.cpu_offload.backend import CpuMoEBackend
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     CpuMoEBackendMetrics,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.config import DEFAULT_DECODE_SPIN_US
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
@@ -40,6 +41,7 @@ def create_cpu_moe_backend(
     detailed_metrics: CpuMoEBackendMetrics | None = None,
     threads: int = 0,
     decode_threads_per_numa: int = 4,
+    decode_spin_us: int = DEFAULT_DECODE_SPIN_US,
     cpu_set: str | None = None,
 ) -> CpuMoEBackend:
     """Create a CPU backend without maintaining mutable global state."""
@@ -63,6 +65,7 @@ def create_cpu_moe_backend(
         return PackedNumaTpCpuMoEBackend(
             threads=threads,
             decode_threads_per_numa=decode_threads_per_numa,
+            decode_spin_us=decode_spin_us,
             cpu_set=cpu_set,
             detailed_metrics=detailed_metrics,
         )

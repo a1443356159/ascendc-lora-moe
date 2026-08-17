@@ -34,6 +34,8 @@ PROFILE_SEED_TEXT = (
     "This deterministic systems benchmark passage is repeated to create an exact "
     "token workload for CPU MoE performance analysis. "
 )
+DEFAULT_DECODE_SPIN_US = 5_000
+MAX_DECODE_SPIN_US = 50_000
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,6 +77,16 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Active workers per NUMA node for packed_numa_tp M=1 Decode "
             "(default: 4)."
+        ),
+    )
+    parser.add_argument(
+        "--cpu-decode-spin-us",
+        type=int,
+        default=DEFAULT_DECODE_SPIN_US,
+        help=(
+            "Busy-wait budget after packed_numa_tp M=1 Decode work in "
+            "microseconds; 0 restores sleep-after-each-layer behavior "
+            "(default: 5000)."
         ),
     )
     parser.add_argument(
@@ -123,6 +135,13 @@ def validate_args(args: argparse.Namespace) -> None:
     ):
         raise ValueError("cpu-decode-threads-per-numa must be in [1,64]")
     if (
+        args.cpu_decode_spin_us < 0
+        or args.cpu_decode_spin_us > MAX_DECODE_SPIN_US
+    ):
+        raise ValueError(
+            f"cpu-decode-spin-us must be in [0,{MAX_DECODE_SPIN_US}]"
+        )
+    if (
         args.cpu_backend in ("packed_numa", "packed_numa_tp")
         and not args.cpu_cpuset
     ):
@@ -143,6 +162,9 @@ def configure_environment(args: argparse.Namespace) -> None:
     os.environ["VLLM_ASCEND_CPU_MOE_THREADS"] = str(args.cpu_threads)
     os.environ["VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA"] = str(
         args.cpu_decode_threads_per_numa
+    )
+    os.environ["VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US"] = str(
+        args.cpu_decode_spin_us
     )
     if args.cpu_cpuset:
         os.environ["VLLM_ASCEND_CPU_MOE_CPUSET"] = args.cpu_cpuset
@@ -174,6 +196,7 @@ def print_plan(args: argparse.Namespace) -> None:
                 "cpu_decode_threads_per_numa": (
                     args.cpu_decode_threads_per_numa
                 ),
+                "cpu_decode_spin_us": args.cpu_decode_spin_us,
                 "cpu_cpuset": args.cpu_cpuset,
                 "resident_npu_experts": 0,
                 "routing_histogram": False,
@@ -234,6 +257,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_ASCEND_CPU_MOE_BACKEND",
         "VLLM_ASCEND_CPU_MOE_THREADS",
         "VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA",
+        "VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US",
         "VLLM_ASCEND_CPU_MOE_CPUSET",
         "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",

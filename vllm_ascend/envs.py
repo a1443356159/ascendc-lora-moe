@@ -134,6 +134,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA": lambda: int(
         os.getenv("VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA", "4")
     ),
+    # Short busy-wait budget after a packed_numa_tp M=1 Decode layer. Valid
+    # range: 0..50000 microseconds; 0 disables polling. Default: 5000. The
+    # value is non-sensitive and read once during CPU MoE backend construction.
+    "VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US": lambda: int(
+        os.getenv("VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US", "5000")
+    ),
     # Explicit Linux CPU-list assigned to packed NUMA backends, for example
     # "0-143,168-191". Empty disables NUMA scheduling. Default: empty.
     # Non-sensitive and read once during CPU MoE backend construction.

@@ -35,7 +35,8 @@ class PersistentNumaExecutor {
   const NumaThreadTopology& topology() const { return topology_; }
 
   void Run(const std::vector<int>& active_threads_per_node,
-           const std::function<void(int)>& worker_task);
+           const std::function<void(int)>& worker_task,
+           int64_t spin_timeout_us = 0);
 
   PersistentNumaExecutorStats Stats() const;
 
@@ -44,6 +45,8 @@ class PersistentNumaExecutor {
   struct WorkerState;
 
   void WorkerLoop(int worker_index, WorkerState* state);
+  bool SpinUntilWork(WorkerState* state, uint64_t observed_generation,
+                     int64_t timeout_us);
   void StopAndJoin();
 
   NumaThreadTopology topology_;

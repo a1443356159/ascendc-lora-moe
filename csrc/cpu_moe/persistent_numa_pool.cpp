@@ -7,6 +7,7 @@
 
 #include "persistent_numa_pool.h"
 
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -16,6 +17,10 @@
 #include <utility>
 
 namespace vllm_ascend::cpu_moe {
+
+namespace {
+constexpr int kSpinClockCheckIterations = 256;
+}  // namespace
 
 struct PersistentNumaExecutor::RunContext {
   explicit RunContext(const std::function<void(int)>& task,
@@ -30,13 +35,15 @@ struct PersistentNumaExecutor::RunContext {
   std::exception_ptr first_exception;
 };
 
-struct PersistentNumaExecutor::WorkerState {
-  std::mutex mutex;
+struct alignas(64) PersistentNumaExecutor::WorkerState {
+  std::mutex park_mutex;
   std::condition_variable cv;
   std::thread thread;
-  RunContext* context = nullptr;
-  uint64_t generation = 0;
-  bool stop = false;
+  std::atomic<RunContext*> context{nullptr};
+  std::atomic<uint64_t> generation{0};
+  std::atomic<int64_t> spin_timeout_us{0};
+  std::atomic<bool> parked{false};
+  std::atomic<bool> stop{false};
 };
 
 struct PersistentNumaExecutorSynchronization {
@@ -52,6 +59,14 @@ namespace {
 bool SameTopology(const NumaThreadTopology& lhs,
                   const NumaThreadTopology& rhs) {
   return lhs.cpu_ids == rhs.cpu_ids && lhs.node_offsets == rhs.node_offsets;
+}
+
+inline void CpuRelax() {
+#if defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#else
+  std::this_thread::yield();
+#endif
 }
 
 }  // namespace
@@ -90,14 +105,39 @@ PersistentNumaExecutor::PersistentNumaExecutor(NumaThreadTopology topology)
 
 PersistentNumaExecutor::~PersistentNumaExecutor() { StopAndJoin(); }
 
+bool PersistentNumaExecutor::SpinUntilWork(WorkerState* state,
+                                           uint64_t observed_generation,
+                                           int64_t timeout_us) {
+  if (timeout_us <= 0) {
+    return false;
+  }
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::microseconds(timeout_us);
+  int iterations = 0;
+  while (!state->stop.load(std::memory_order_acquire)) {
+    if (state->generation.load(std::memory_order_acquire) !=
+        observed_generation) {
+      return true;
+    }
+    CpuRelax();
+    if (++iterations == kSpinClockCheckIterations) {
+      iterations = 0;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 void PersistentNumaExecutor::StopAndJoin() {
   if (stopped_.exchange(true)) {
     return;
   }
   for (const auto& worker : workers_) {
     {
-      std::lock_guard<std::mutex> lock(worker->mutex);
-      worker->stop = true;
+      std::lock_guard<std::mutex> lock(worker->park_mutex);
+      worker->stop.store(true, std::memory_order_release);
     }
     worker->cv.notify_one();
   }
@@ -126,18 +166,35 @@ void PersistentNumaExecutor::WorkerLoop(int worker_index,
 
   uint64_t observed_generation = 0;
   while (true) {
-    RunContext* context = nullptr;
-    {
-      std::unique_lock<std::mutex> lock(state->mutex);
+    uint64_t generation =
+        state->generation.load(std::memory_order_acquire);
+    if (generation == observed_generation &&
+        !SpinUntilWork(state, observed_generation,
+                       state->spin_timeout_us.load(
+                           std::memory_order_relaxed))) {
+      std::unique_lock<std::mutex> lock(state->park_mutex);
+      // Publish the parked state before checking generation again. A submitter
+      // either observes parked=true and notifies us, or this predicate sees
+      // the already-published generation without sleeping.
+      state->parked.store(true, std::memory_order_release);
       state->cv.wait(lock, [state, observed_generation] {
-        return state->stop || state->generation != observed_generation;
+        return state->stop.load(std::memory_order_acquire) ||
+               state->generation.load(std::memory_order_acquire) !=
+                   observed_generation;
       });
-      if (state->stop) {
-        return;
-      }
-      observed_generation = state->generation;
-      context = state->context;
+      state->parked.store(false, std::memory_order_release);
+      generation = state->generation.load(std::memory_order_acquire);
+    } else {
+      generation = state->generation.load(std::memory_order_acquire);
     }
+    if (state->stop.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (generation == observed_generation) {
+      continue;
+    }
+    observed_generation = generation;
+    RunContext* context = state->context.load(std::memory_order_acquire);
 
     try {
       context->worker_task(worker_index);
@@ -159,7 +216,7 @@ void PersistentNumaExecutor::WorkerLoop(int worker_index,
 
 void PersistentNumaExecutor::Run(
     const std::vector<int>& active_threads_per_node,
-    const std::function<void(int)>& worker_task) {
+    const std::function<void(int)>& worker_task, int64_t spin_timeout_us) {
   if (active_threads_per_node.size() !=
       static_cast<std::size_t>(topology_.NodeCount())) {
     throw std::invalid_argument(
@@ -180,17 +237,25 @@ void PersistentNumaExecutor::Run(
     throw std::invalid_argument(
         "Persistent NUMA execution requires at least one active worker");
   }
+  if (spin_timeout_us < 0) {
+    throw std::invalid_argument(
+        "Persistent NUMA spin timeout must be non-negative");
+  }
 
   std::lock_guard<std::mutex> serialized(sync_->run_mutex);
   RunContext context(worker_task, static_cast<int>(active_workers.size()));
   for (const int worker_index : active_workers) {
     WorkerState* state = workers_[worker_index].get();
-    {
-      std::lock_guard<std::mutex> lock(state->mutex);
-      state->context = &context;
-      ++state->generation;
+    state->context.store(&context, std::memory_order_relaxed);
+    state->spin_timeout_us.store(spin_timeout_us, std::memory_order_relaxed);
+    state->generation.fetch_add(1, std::memory_order_release);
+    if (state->parked.load(std::memory_order_acquire)) {
+      // Lock only on the cold parked path. This pairs publication with the
+      // condition-variable wait and prevents a notify between its predicate
+      // check and atomic unlock-and-sleep transition.
+      std::lock_guard<std::mutex> lock(state->park_mutex);
+      state->cv.notify_one();
     }
-    state->cv.notify_one();
   }
   {
     std::unique_lock<std::mutex> lock(context.completion_mutex);

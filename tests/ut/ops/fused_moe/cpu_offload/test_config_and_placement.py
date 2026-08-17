@@ -30,6 +30,7 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_BACKEND",
     "VLLM_ASCEND_CPU_MOE_THREADS",
     "VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA",
+    "VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US",
     "VLLM_ASCEND_CPU_MOE_CPUSET",
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
@@ -192,6 +193,29 @@ def test_enabled_config_reads_decode_threads_per_numa(
     config = CpuMoEOffloadConfig.from_env()
 
     assert config.decode_threads_per_numa == 2
+
+
+@pytest.mark.parametrize("value", [0, 5000, 50000])
+def test_enabled_config_reads_decode_spin_budget(
+    monkeypatch: pytest.MonkeyPatch, value: int
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US", str(value))
+
+    assert CpuMoEOffloadConfig.from_env().decode_spin_us == value
+
+
+@pytest.mark.parametrize("value", [-1, 50001])
+def test_enabled_config_rejects_invalid_decode_spin_budget(
+    monkeypatch: pytest.MonkeyPatch, value: int
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_DECODE_SPIN_US", str(value))
+
+    with pytest.raises(ValueError, match="decode spin budget"):
+        CpuMoEOffloadConfig.from_env()
 
 
 @pytest.mark.parametrize("value", [0, 65])

@@ -26,6 +26,7 @@ namespace {
 
 constexpr int kTimingCount = 13;
 constexpr int kWorkerTraceColumns = 12;
+constexpr int64_t kMaxDecodeSpinUs = 50000;
 
 int64_t NowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -81,7 +82,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
     const at::Tensor& topk_weights, const at::Tensor& packed_w13,
     const at::Tensor& packed_w2, at::IntArrayRef cpu_ids,
     at::IntArrayRef node_offsets, int64_t decode_threads_per_numa,
-    bool collect_metrics, bool collect_worker_trace) {
+    int64_t decode_spin_us, bool collect_metrics,
+    bool collect_worker_trace) {
   const int64_t total_started = NowNs();
   CheckCpuContiguous(hidden_states, "hidden_states");
   CheckCpuContiguous(topk_ids, "topk_ids");
@@ -136,6 +138,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
   TORCH_CHECK(decode_threads_per_numa > 0 &&
                   decode_threads_per_numa <= 64,
               "decode_threads_per_numa must be in [1,64]");
+  TORCH_CHECK(decode_spin_us >= 0 && decode_spin_us <= kMaxDecodeSpinUs,
+              "decode_spin_us must be in [0,", kMaxDecodeSpinUs, "]");
   const int64_t* ids = topk_ids.data_ptr<int64_t>();
   for (int slot = 0; slot < topk; ++slot) {
     TORCH_CHECK(ids[slot] >= 0 && ids[slot] < experts,
@@ -356,7 +360,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
     if (collect_worker_trace) {
       trace_row[11] = NowNs();
     }
-  });
+  }, decode_spin_us);
   const int64_t executor_ns = NowNs() - experts_started;
 
   std::vector<int64_t> timings(kTimingCount, 0);
@@ -395,15 +399,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def(
-      "cpu_moe_packed_forward_numa_tp_decode_worker_trace(Tensor "
+      "cpu_moe_packed_forward_numa_tp_decode_hybrid_spin(Tensor "
       "hidden_states, "
       "Tensor topk_ids, Tensor topk_weights, Tensor packed_w13, "
       "Tensor packed_w2, int[] cpu_ids, int[] node_offsets, "
-      "int decode_threads_per_numa=4, bool collect_metrics=False, "
-      "bool collect_worker_trace=False) -> (Tensor, Tensor, Tensor)");
+      "int decode_threads_per_numa=4, int decode_spin_us=5000, "
+      "bool collect_metrics=False, bool collect_worker_trace=False) -> "
+      "(Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
-  ops.impl("cpu_moe_packed_forward_numa_tp_decode_worker_trace",
+  ops.impl("cpu_moe_packed_forward_numa_tp_decode_hybrid_spin",
            &vllm_ascend::cpu_moe::PackedNumaTpDecodeFusedMoE);
 }
