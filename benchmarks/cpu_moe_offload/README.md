@@ -487,6 +487,23 @@ Detailed backend timing is controlled by
 normal CPU-offload execution leaves it disabled and follows the uninstrumented
 backend path.
 
+For `packed_numa_tp`, add `--cpu-worker-trace` to diagnose Decode scaling. The
+runner then enables `VLLM_ASCEND_CPU_MOE_WORKER_TRACE=1` and writes three extra
+files in every `run-XX` directory:
+
+```text
+cpu_worker_trace.json          # open in Perfetto or chrome://tracing
+cpu_worker_trace_summary.json  # machine-readable per-NUMA percentiles
+cpu_worker_trace_summary.md    # compact NUMA/barrier/bandwidth table
+```
+
+Each persistent worker records only fixed phase boundaries: W13+SiLU, the
+node-local dependency barrier, W2, the global barrier, and final reduction.
+No per-microkernel event, logging, lock, or Python callback is used inside the
+worker loop. The reported effective GB/s is based on logical FP32 weight bytes,
+not a hardware DDR counter. See `docs/cpu-moe-worker-timeline-profile.md` for
+the exact command and interpretation.
+
 For `packed_neon`, W13/activation/W2 timings partition the parallel expert wall
 time in proportion to accumulated per-expert task time. For phased
 `packed_numa` Prefill, the duration of each phase is the maximum node duration;

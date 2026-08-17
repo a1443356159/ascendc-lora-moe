@@ -35,6 +35,7 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
     "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
     "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
+    "VLLM_ASCEND_CPU_MOE_WORKER_TRACE",
     "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH",
 )
 
@@ -131,6 +132,26 @@ def test_enabled_config_reads_detailed_profile_flag(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED", "1")
 
     assert CpuMoEOffloadConfig.from_env().profile_detailed
+
+
+def test_enabled_config_reads_worker_trace_flag(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_numa_tp")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", "/tmp")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_CPUSET", "0-3")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_WORKER_TRACE", "1")
+
+    assert CpuMoEOffloadConfig.from_env().worker_trace
+
+
+def test_worker_trace_rejects_other_backends(monkeypatch: pytest.MonkeyPatch):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_WORKER_TRACE", "1")
+
+    with pytest.raises(ValueError, match="requires backend='packed_numa_tp'"):
+        CpuMoEOffloadConfig.from_env()
 
 
 def test_enabled_config_reads_existing_fp32_sidecar_path(

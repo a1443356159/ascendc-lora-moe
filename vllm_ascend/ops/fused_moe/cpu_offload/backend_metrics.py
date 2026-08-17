@@ -61,6 +61,21 @@ ROUTING_DISTRIBUTION_NAMES = (
 _PROJECTION_TASK_COLUMNS = 96
 _GEMV_OUTPUT_COLUMNS = 16
 
+WORKER_TRACE_FIELD_NAMES = (
+    "node",
+    "local_rank",
+    "cpu_id",
+    "worker_start_ns",
+    "node_barrier_enter_ns",
+    "node_barrier_exit_ns",
+    "w2_begin_ns",
+    "global_barrier_enter_ns",
+    "global_barrier_exit_ns",
+    "reduction_begin_ns",
+    "reduction_end_ns",
+    "worker_done_ns",
+)
+
 
 @dataclass
 class _Timing:
@@ -160,14 +175,16 @@ class _Bucket:
 class CpuMoEBackendMetrics:
     """Aggregate one timing sample per backend forward, never per-token arrays."""
 
-    def __init__(self, enabled: bool) -> None:
+    def __init__(self, enabled: bool, worker_trace_enabled: bool = False) -> None:
         self.enabled = enabled
+        self.worker_trace_enabled = worker_trace_enabled
         self.layer_name: str | None = None
         self.layer_index: int | None = None
         self._buckets = {name: _Bucket() for name in BUCKET_NAMES}
+        self._worker_traces: list[dict[str, Any]] = []
 
     def bind_layer(self, layer: torch.nn.Module) -> None:
-        if not self.enabled:
+        if not (self.enabled or self.worker_trace_enabled):
             return
         self.layer_name = str(getattr(layer, "layer_name", "unknown"))
         layer_index = getattr(layer, "layer_id", None)
@@ -224,6 +241,38 @@ class CpuMoEBackendMetrics:
                 timing.reset()
             for distribution in bucket.distributions.values():
                 distribution.reset()
+        self._worker_traces.clear()
+
+    def record_worker_trace(
+        self,
+        *,
+        tokens: int,
+        rows: Sequence[Sequence[int]],
+        hidden_size: int,
+        local_intermediate_size: int,
+        top_k: int,
+        node_ids: Sequence[int],
+    ) -> None:
+        """Store one fixed-size Decode worker timeline emitted by C++."""
+        if not self.worker_trace_enabled:
+            return
+        normalized_rows = [[int(value) for value in row] for row in rows]
+        expected_columns = len(WORKER_TRACE_FIELD_NAMES)
+        if any(len(row) != expected_columns for row in normalized_rows):
+            raise ValueError(
+                "CPU MoE worker trace row does not match the trace schema"
+            )
+        self._worker_traces.append(
+            {
+                "call_index": len(self._worker_traces),
+                "tokens": int(tokens),
+                "hidden_size": int(hidden_size),
+                "local_intermediate_size": int(local_intermediate_size),
+                "top_k": int(top_k),
+                "node_ids": [int(node) for node in node_ids],
+                "rows": normalized_rows,
+            }
+        )
 
     def snapshot(self) -> dict[str, Any]:
         buckets = {}
@@ -252,6 +301,7 @@ class CpuMoEBackendMetrics:
             "layer_name": self.layer_name,
             "layer_index": self.layer_index,
             "buckets": buckets,
+            "worker_traces": list(self._worker_traces),
         }
 
 
@@ -260,9 +310,13 @@ def snapshot_cpu_moe_backend_metrics(model: torch.nn.Module) -> dict[str, Any]:
     layers = [collector.snapshot() for collector in collectors]
     layers.sort(key=_layer_sort_key)
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "enabled": any(collector.enabled for collector in collectors),
+        "worker_trace_enabled": any(
+            collector.worker_trace_enabled for collector in collectors
+        ),
         "timing_names": list(BACKEND_TIMING_NAMES),
+        "worker_trace_fields": list(WORKER_TRACE_FIELD_NAMES),
         "layers": layers,
     }
 

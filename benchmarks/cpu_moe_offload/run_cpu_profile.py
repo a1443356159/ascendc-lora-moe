@@ -28,6 +28,7 @@ from cpu_profile_common import (  # noqa: E402
     render_profile_markdown,
     render_repeated_profile_markdown,
 )
+from worker_trace import write_worker_trace_outputs  # noqa: E402
 
 PROFILE_SEED_TEXT = (
     "This deterministic systems benchmark passage is repeated to create an exact "
@@ -84,6 +85,14 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--cpu-worker-trace",
+        action="store_true",
+        help=(
+            "Collect fixed-size per-worker timelines for packed_numa_tp "
+            "M=1 Decode and write Perfetto/Chrome trace output."
+        ),
+    )
+    parser.add_argument(
         "--output-root",
         type=Path,
         default=Path("/workspace/lyt/results/cpu-moe-profile"),
@@ -118,6 +127,8 @@ def validate_args(args: argparse.Namespace) -> None:
         and not args.cpu_cpuset
     ):
         raise ValueError(f"{args.cpu_backend} requires --cpu-cpuset")
+    if args.cpu_worker_trace and args.cpu_backend != "packed_numa_tp":
+        raise ValueError("cpu-worker-trace requires cpu-backend=packed_numa_tp")
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
 
@@ -141,6 +152,9 @@ def configure_environment(args: argparse.Namespace) -> None:
     os.environ["VLLM_ASCEND_CPU_MOE_LOG_TIMINGS"] = "0"
     os.environ["VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS"] = "1"
     os.environ["VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED"] = "1"
+    os.environ["VLLM_ASCEND_CPU_MOE_WORKER_TRACE"] = (
+        "1" if args.cpu_worker_trace else "0"
+    )
     os.environ["VLLM_ASCEND_MOE_ROUTING_STATS"] = "0"
 
 
@@ -164,6 +178,7 @@ def print_plan(args: argparse.Namespace) -> None:
                 "resident_npu_experts": 0,
                 "routing_histogram": False,
                 "detailed_backend_timing": True,
+                "worker_trace": args.cpu_worker_trace,
                 "max_num_batched_tokens": args.max_num_batched_tokens,
             },
             indent=2,
@@ -224,6 +239,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
         "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
         "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
+        "VLLM_ASCEND_CPU_MOE_WORKER_TRACE",
         "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH",
         "VLLM_ASCEND_MOE_ROUTING_STATS",
     )
@@ -398,6 +414,9 @@ def run_profile_workload(
         }
         run_dir = output_dir / f"run-{run_index:02d}"
         run_dir.mkdir()
+        if args.cpu_worker_trace:
+            trace_summary = write_worker_trace_outputs(run_dir, backend_metrics)
+            profile["worker_trace_summary"] = trace_summary
         write_json(run_dir / "request.json", request)
         write_json(run_dir / "cpu_profile.json", profile)
         (run_dir / "cpu_profile_summary.md").write_text(

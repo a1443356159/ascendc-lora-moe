@@ -25,6 +25,7 @@ namespace vllm_ascend::cpu_moe {
 namespace {
 
 constexpr int kTimingCount = 13;
+constexpr int kWorkerTraceColumns = 12;
 
 int64_t NowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -75,12 +76,12 @@ std::pair<int, int> StaticOutputRange(int width, int rank, int threads) {
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
+std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
     const at::Tensor& hidden_states, const at::Tensor& topk_ids,
     const at::Tensor& topk_weights, const at::Tensor& packed_w13,
     const at::Tensor& packed_w2, at::IntArrayRef cpu_ids,
     at::IntArrayRef node_offsets, int64_t decode_threads_per_numa,
-    bool collect_metrics) {
+    bool collect_metrics, bool collect_worker_trace) {
   const int64_t total_started = NowNs();
   CheckCpuContiguous(hidden_states, "hidden_states");
   CheckCpuContiguous(topk_ids, "topk_ids");
@@ -208,6 +209,17 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       collect_metrics ? topology.ThreadCount() : 0, 0);
   TeamBarrier global_barrier;
   const int active_worker_count = active_thread_offsets.back();
+  at::Tensor worker_trace = collect_worker_trace
+                                ? at::full(
+                                      {active_worker_count,
+                                       kWorkerTraceColumns},
+                                      -1,
+                                      at::TensorOptions().dtype(at::kLong))
+                                : at::empty(
+                                      {0, kWorkerTraceColumns},
+                                      at::TensorOptions().dtype(at::kLong));
+  int64_t* worker_trace_ptr =
+      collect_worker_trace ? worker_trace.data_ptr<int64_t>() : nullptr;
   qwen3_moe_gemm::GemmConfig task_config;
   task_config.threads = 1;
   int64_t reduction_ns = 0;
@@ -219,6 +231,17 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
     const int local_rank = topology.thread_local_ranks[thread];
     const int node_threads = active_threads[node];
     const int active_rank = active_thread_offsets[node] + local_rank;
+    int64_t* trace_row =
+        collect_worker_trace
+            ? worker_trace_ptr +
+                  static_cast<std::size_t>(active_rank) * kWorkerTraceColumns
+            : nullptr;
+    if (collect_worker_trace) {
+      trace_row[0] = node;
+      trace_row[1] = local_rank;
+      trace_row[2] = topology.cpu_ids[thread];
+      trace_row[3] = NowNs();
+    }
     const auto [intermediate_begin, intermediate_end] =
         StaticOutputRange(local_intermediate, local_rank, node_threads);
     const auto [hidden_begin, hidden_end] =
@@ -269,7 +292,14 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
 
     // W2 reads the full node-local intermediate shard.  This is the only
     // dependency barrier required inside a node.
+    if (collect_worker_trace) {
+      trace_row[4] = NowNs();
+    }
     node_barriers[node].Wait(node_threads);
+    if (collect_worker_trace) {
+      trace_row[5] = NowNs();
+      trace_row[6] = NowNs();
+    }
     const int64_t w2_started = collect_metrics ? NowNs() : 0;
     for (int slot = 0; slot < topk; ++slot) {
       const int expert = static_cast<int>(ids[slot]);
@@ -289,9 +319,18 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
 
     // Cross-NUMA synchronization is deliberately coarse: all partial outputs
     // are published once, then one worker performs a contiguous final write.
+    if (collect_worker_trace) {
+      trace_row[7] = NowNs();
+    }
     global_barrier.Wait(active_worker_count);
+    if (collect_worker_trace) {
+      trace_row[8] = NowNs();
+    }
     if (active_rank == 0) {
       const int64_t reduction_started = NowNs();
+      if (collect_worker_trace) {
+        trace_row[9] = reduction_started;
+      }
       for (int column = 0; column < hidden; ++column) {
         float sum = 0.0F;
         for (int node_index = 0; node_index < nodes; ++node_index) {
@@ -310,6 +349,12 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
         }
       }
       reduction_ns = NowNs() - reduction_started;
+      if (collect_worker_trace) {
+        trace_row[10] = reduction_started + reduction_ns;
+      }
+    }
+    if (collect_worker_trace) {
+      trace_row[11] = NowNs();
     }
   });
   const int64_t executor_ns = NowNs() - experts_started;
@@ -343,21 +388,22 @@ std::tuple<at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       0, total_ns - validation_ns - output_init_ns - input_copy_ns -
              executor_ns);
   timings[12] = total_ns;
-  return {output, MakeTimings(timings, collect_metrics)};
+  return {output, MakeTimings(timings, collect_metrics), worker_trace};
 }
 
 }  // namespace vllm_ascend::cpu_moe
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def(
-      "cpu_moe_packed_forward_numa_tp_decode_aligned(Tensor hidden_states, "
+      "cpu_moe_packed_forward_numa_tp_decode_worker_trace(Tensor "
+      "hidden_states, "
       "Tensor topk_ids, Tensor topk_weights, Tensor packed_w13, "
       "Tensor packed_w2, int[] cpu_ids, int[] node_offsets, "
-      "int decode_threads_per_numa=4, bool collect_metrics=False) -> "
-      "(Tensor, Tensor)");
+      "int decode_threads_per_numa=4, bool collect_metrics=False, "
+      "bool collect_worker_trace=False) -> (Tensor, Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
-  ops.impl("cpu_moe_packed_forward_numa_tp_decode_aligned",
+  ops.impl("cpu_moe_packed_forward_numa_tp_decode_worker_trace",
            &vllm_ascend::cpu_moe::PackedNumaTpDecodeFusedMoE);
 }

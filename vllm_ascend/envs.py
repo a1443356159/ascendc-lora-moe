@@ -179,6 +179,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED": lambda: _parse_boolean_flag(
         "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED", "0"
     ),
+    # Collect a fixed-size per-worker timeline for packed_numa_tp M=1 Decode.
+    # Valid values: 0/1; default: 0. Non-sensitive and read once during CPU
+    # MoE method construction. The trace adds a small number of clock reads
+    # per worker and layer and is intended only for offline profiling.
+    "VLLM_ASCEND_CPU_MOE_WORKER_TRACE": lambda: _parse_boolean_flag(
+        "VLLM_ASCEND_CPU_MOE_WORKER_TRACE", "0"
+    ),
     # Local directory containing persistent FP32 routed-expert sidecar
     # weights for the CPU MoE backend. Empty means the original BF16
     # checkpoint path with per-active-expert conversion. Non-sensitive.

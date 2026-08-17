@@ -44,6 +44,7 @@ class CpuMoEOffloadConfig:
     log_timings: bool = False
     collect_phase_metrics: bool = False
     profile_detailed: bool = False
+    worker_trace: bool = False
     fp32_weights_path: str | None = None
     threads: int = 0
     decode_threads_per_numa: int = 4
@@ -62,6 +63,7 @@ class CpuMoEOffloadConfig:
             log_timings=envs.VLLM_ASCEND_CPU_MOE_LOG_TIMINGS,
             collect_phase_metrics=envs.VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS,
             profile_detailed=envs.VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED,
+            worker_trace=envs.VLLM_ASCEND_CPU_MOE_WORKER_TRACE,
             fp32_weights_path=envs.VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH.strip()
             or None,
             threads=envs.VLLM_ASCEND_CPU_MOE_THREADS,
@@ -98,6 +100,10 @@ class CpuMoEOffloadConfig:
             raise ValueError(
                 "CPU MoE decode threads per NUMA must be in [1,64], got "
                 f"{self.decode_threads_per_numa}"
+            )
+        if self.worker_trace and self.backend != PACKED_NUMA_TP_BACKEND:
+            raise ValueError(
+                "CPU MoE worker trace requires backend='packed_numa_tp'"
             )
         if (
             self.backend

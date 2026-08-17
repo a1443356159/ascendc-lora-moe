@@ -82,7 +82,7 @@ def _require_numa_tp_extension() -> None:
         name
         for name in (
             "cpu_moe_pack_weights_numa_tp",
-            "cpu_moe_packed_forward_numa_tp_decode_aligned",
+            "cpu_moe_packed_forward_numa_tp_decode_worker_trace",
         )
         if not hasattr(torch.ops._C_ascend, name)
     ]
@@ -150,6 +150,39 @@ def test_numa_tp_backend_matches_reference_and_preserves_prefill(
 
     torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
     assert actual.dtype == dtype
+
+
+def test_numa_tp_decode_collects_fixed_worker_timeline() -> None:
+    _require_numa_tp_extension()
+    cpu_ids, _, cpu_set = _available_test_cpus()
+    metrics = CpuMoEBackendMetrics(False, worker_trace_enabled=True)
+    backend = PackedNumaTpCpuMoEBackend(
+        threads=len(cpu_ids),
+        cpu_set=cpu_set,
+        decode_threads_per_numa=1,
+        detailed_metrics=metrics,
+    )
+    generator = torch.Generator().manual_seed(2026)
+    w13_weight = torch.randn(4, 256, 128, generator=generator)
+    w2_weight = torch.randn(4, 128, 128, generator=generator)
+    packed_w13, packed_w2 = backend.prepare_weights(w13_weight, w2_weight)
+
+    backend.forward(
+        torch.randn(1, 128, generator=generator),
+        torch.tensor([[0, 1]], dtype=torch.int64),
+        torch.tensor([[0.25, 0.75]], dtype=torch.float32),
+        packed_w13,
+        packed_w2,
+    )
+
+    traces = metrics.snapshot()["worker_traces"]
+    assert len(traces) == 1
+    rows = traces[0]["rows"]
+    assert len(rows) == 2
+    assert all(len(row) == 12 for row in rows)
+    assert {row[2] for row in rows}.issubset(set(cpu_ids))
+    assert all(row[3] <= row[4] <= row[5] <= row[7] <= row[8] for row in rows)
+    assert sum(row[9] >= 0 for row in rows) == 1
 
 
 @pytest.mark.parametrize(("tokens", "topk"), [(1, 4), (7, 3), (33, 2)])

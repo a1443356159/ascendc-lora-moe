@@ -871,3 +871,57 @@ Prefill，该波动指向 NUMA 页面放置、node straggler 或外部资源争�
 保存每 worker W13/W2 时间，最终只输出全局最大值，不能再支持可靠根因判断。下一阶段
 先实现低扰动 per-worker phase timeline 和 per-NUMA barrier/placement 诊断，不继续
 依据推算带宽盲调 kernel。
+
+## `feature/cpu-moe-worker-timeline-profile`
+
+### `THIS COMMIT` — `perf(moe): add per-worker NUMA timeline profiling`
+
+目标：停止依据全局最大值和推算带宽盲调 Decode kernel，以低扰动数据回答哪个 NUMA、
+哪个 worker、哪一个 barrier 造成 `packed_numa_tp` 扩展性和带宽异常。
+
+主要变化：
+
+- 新增非敏感开关 `VLLM_ASCEND_CPU_MOE_WORKER_TRACE`，默认0、仅接受0/1，仅在
+  `packed_numa_tp` 单 token Decode profile 中启用；
+- C++ persistent worker 每层只向独占固定行写12个 phase-boundary 时间戳，覆盖
+  W13+SiLU、node barrier、W2、global barrier、owner reduction 和总生命周期；无锁、
+  无原子队列、无日志、无 per-microkernel event；
+- operator ABI 更新为
+  `cpu_moe_packed_forward_numa_tp_decode_worker_trace`，防止旧扩展静默缺失数据；
+- Python collector 保留 layer/call/NUMA/local-rank/CPU ID 和 shape 元数据，reset 后不
+  泄漏上一轮 request；
+- `run_cpu_profile.py --cpu-worker-trace` 在每个 `run-XX` 生成 Perfetto/Chrome trace、
+  JSON per-NUMA percentile 以及 Markdown 汇总；汇总包含 node 内/跨 node barrier、
+  W13/W2 makespan、逻辑 FP32 weight GB/s 和最慢 layer call；
+- `docs/cpu-moe-worker-timeline-profile.md` 记录构建、NPU3 实测命令、结果解释和5%扰动
+  对照门槛。
+
+当前无 NPU 验证：
+
+```text
+CPU MoE、profile helpers 和 worker trace renderer：129 passed，6 skipped
+numa_tp_fused_moe.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+Python compileall 与 profile --print-plan：通过
+git diff --check：通过
+```
+
+遵照仓库约束，本轮没有重编 optional CPU extension、没有启动 NPU。扩展 CPU 数值测试
+和真实三轮 profile 等待用户执行。
+
+用户随后完成扩展重编、CPU正确性测试和NPU3三轮真实profile，结果目录为
+`20260817T045229Z-p0-in128-out16-r3`。每轮采集720个Decode层调用，三轮合计2160个
+样本。28个活跃worker的启动扇出P50为`2.89-3.21 ms`，P95为`14.19-15.91 ms`；
+NUMA7在52.4%的调用中最后到达W2 global barrier，NUMA5占23.0%。NUMA7的
+CPU171/local-rank3启动延迟P95达到`14.1-15.6 ms`，而NUMA0-4内部通常约`0.02 ms`。
+
+NUMA7一旦启动，critical W13 compute通常只需约`1.2-1.35 ms`，证明它不是慢计算
+节点。早到NUMA的global barrier等待P95达到`12-15 ms`。按实际worker compute重建的
+同步执行路径P50约`3.0-3.2 ms/layer`，实际为`8.3-8.6 ms/layer`，worker逐个唤醒和
+启动错位约占Decode backend wall的一半。当前`PersistentNumaExecutor`虽然持久化了
+线程生命周期，但每层仍通过per-worker mutex/condition-variable依次唤醒，成为明确
+根因。
+
+带trace三轮Decode为`1.741/1.687/1.820 token/s`，backend为
+`416/449/412 ms/token`；相对上一轮无trace中位数约有8%扰动，因此headline吞吐仍以
+无trace结果为准。下一分支参考KTransformers WorkerPool的混合等待思路，只让28个
+Decode活跃worker在层间短时轮询共享generation，超时后再进入睡眠。

@@ -174,6 +174,29 @@ def test_reference_backend_detailed_profile_covers_all_operations():
     assert metrics.snapshot()["buckets"]["multi_token_forward"]["calls"] == 0
 
 
+def test_backend_metrics_records_and_resets_worker_trace():
+    metrics = CpuMoEBackendMetrics(enabled=False, worker_trace_enabled=True)
+    metrics.bind_layer(
+        type("Layer", (), {"layer_name": "model.layers.3.mlp", "layer_id": 3})()
+    )
+    row = [0, 0, 48, 100, 200, 210, 211, 300, 320, 321, 330, 331]
+
+    metrics.record_worker_trace(
+        tokens=1,
+        rows=[row],
+        hidden_size=2048,
+        local_intermediate_size=96,
+        top_k=8,
+        node_ids=[0],
+    )
+
+    snapshot = metrics.snapshot()
+    assert snapshot["layer_index"] == 3
+    assert snapshot["worker_traces"][0]["rows"] == [row]
+    metrics.reset()
+    assert metrics.snapshot()["worker_traces"] == []
+
+
 def test_backend_metrics_expert_m_percentiles_and_numa_schedule():
     metrics = CpuMoEBackendMetrics(enabled=True)
     timings = {name: 0.0 for name in BACKEND_TIMING_NAMES}

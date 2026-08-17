@@ -160,7 +160,9 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
         super().__init__(moe=moe)
         self.config = config
         self.tid2eid = tid2eid
-        self.backend_metrics = CpuMoEBackendMetrics(config.profile_detailed)
+        self.backend_metrics = CpuMoEBackendMetrics(
+            config.profile_detailed, worker_trace_enabled=config.worker_trace
+        )
         self.backend = create_cpu_moe_backend(
             config.backend,
             detailed_metrics=self.backend_metrics,

@@ -40,7 +40,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             name
             for name in (
                 "cpu_moe_pack_weights_numa_tp",
-                "cpu_moe_packed_forward_numa_tp_decode_aligned",
+                "cpu_moe_packed_forward_numa_tp_decode_worker_trace",
             )
             if not hasattr(torch.ops._C_ascend, name)
         ]
@@ -92,8 +92,8 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         if self._tp_w13 is None or self._tp_w2 is None:
             raise RuntimeError("NUMA-TP weights were not prepared")
         collect_metrics = self.detailed_metrics.enabled
-        output, timings_ns = (
-            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_aligned(
+        output, timings_ns, worker_trace = (
+            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_worker_trace(
                 hidden_states.contiguous(),
                 topk_ids.contiguous(),
                 topk_weights.to(dtype=torch.float32).contiguous(),
@@ -103,6 +103,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 list(self.topology.node_offsets),
                 self.decode_threads_per_numa,
                 collect_metrics,
+                self.detailed_metrics.worker_trace_enabled,
             )
         )
         if collect_metrics:
@@ -132,5 +133,14 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                         BACKEND_TIMING_NAMES, timing_values, strict=True
                     )
                 },
+            )
+        if self.detailed_metrics.worker_trace_enabled:
+            self.detailed_metrics.record_worker_trace(
+                tokens=1,
+                rows=worker_trace.tolist(),
+                hidden_size=int(hidden_states.shape[1]),
+                local_intermediate_size=int(self._tp_w2.shape[3]),
+                top_k=int(topk_ids.shape[1]),
+                node_ids=self.topology.node_ids,
             )
         return output
