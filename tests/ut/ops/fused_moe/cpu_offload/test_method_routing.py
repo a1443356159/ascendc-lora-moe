@@ -83,3 +83,45 @@ def test_method_selects_experts_once_and_passes_routing_to_cpu_backend(monkeypat
     assert phase_bucket["active_experts_sum"] == 3
     routing_bucket = method.routing_stats.snapshot()["buckets"][MULTI_TOKEN_BUCKET]
     assert routing_bucket["expert_counts"] == [2, 1, 1]
+
+
+def test_profiled_compile_boundary_collects_metrics_and_reuses_output():
+    method = AscendCpuOffloadFusedMoEMethod.__new__(
+        AscendCpuOffloadFusedMoEMethod
+    )
+    method.phase_metrics = CpuMoEPhaseMetrics(enabled=True)
+    method.backend_metrics = MagicMock(enabled=True)
+    method.backend = MagicMock()
+    method.backend.forward.return_value = torch.full((2, 3), 4.0)
+    stable_output = torch.empty(2, 3, dtype=torch.bfloat16)
+
+    def copy_to_stable_output(hidden_states, output_cpu):
+        stable_output.copy_(output_cpu)
+        return stable_output
+
+    method.backend.copy_to_compile_output.side_effect = copy_to_stable_output
+    layer = SimpleNamespace(
+        layer_name="model.layers.0.mlp.experts",
+        layer_id=0,
+        w13_weight=torch.empty(3, 4, 3, dtype=torch.bfloat16),
+        w2_weight=torch.empty(3, 3, 2, dtype=torch.bfloat16),
+    )
+    hidden_states = torch.ones(2, 3, dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 2], [1, 0]], dtype=torch.int32)
+    topk_weights = torch.tensor([[0.75, 0.25], [0.6, 0.4]])
+
+    result = method._apply_profiled_compile_boundary(
+        layer=layer,
+        hidden_states=hidden_states,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+    )
+
+    assert result is stable_output
+    method.backend_metrics.bind_layer.assert_called_once_with(layer)
+    method.backend.forward.assert_called_once()
+    method.backend.copy_to_compile_output.assert_called_once()
+    bucket = method.phase_metrics.snapshot()["buckets"][MULTI_TOKEN_BUCKET]
+    assert bucket["calls"] == 1
+    assert bucket["tokens"] == 2
+    assert bucket["active_experts_sum"] == 3

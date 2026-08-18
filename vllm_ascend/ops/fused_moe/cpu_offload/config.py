@@ -146,16 +146,15 @@ class CpuMoEOffloadConfig:
                     "CPU MoE compile experiment requires "
                     "backend='packed_numa_tp'"
                 )
-            enabled_observers = (
-                self.log_timings
-                or self.collect_phase_metrics
-                or self.profile_detailed
-                or self.worker_trace
-            )
-            if enabled_observers:
+            if self.log_timings or self.worker_trace:
                 raise ValueError(
-                    "CPU MoE compile experiment requires timing, phase, "
-                    "detailed, and worker-trace observers to be disabled"
+                    "CPU MoE compile experiment does not support per-call "
+                    "logging or worker-trace observers"
+                )
+            if self.collect_phase_metrics != self.profile_detailed:
+                raise ValueError(
+                    "CPU MoE compile experiment requires phase and detailed "
+                    "backend metrics to be enabled or disabled together"
                 )
         if (
             self.backend

@@ -228,11 +228,18 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
     if args.execution_mode == "compile":
-        if args.profile_mode != "off":
-            raise ValueError("compile execution requires --profile-mode off")
         if args.cpu_backend != "packed_numa_tp":
             raise ValueError(
                 "compile execution requires --cpu-backend packed_numa_tp"
+            )
+        if args.profile_mode == "detailed" and (
+            args.cpu_worker_trace
+            or args.cpu_scheduler_trace
+            or args.cpu_numa_page_audit
+        ):
+            raise ValueError(
+                "compile detailed profiling supports CPU phase and backend "
+                "metrics only"
             )
     if args.profile_mode == "off" and (
         args.cpu_worker_trace
@@ -287,6 +294,12 @@ def print_plan(args: argparse.Namespace) -> None:
                 "workload": "p0",
                 "execution_mode": args.execution_mode,
                 "profile_mode": args.profile_mode,
+                "profile_scope": (
+                    "graph_external_cpu_moe"
+                    if args.execution_mode == "compile"
+                    and args.profile_mode == "detailed"
+                    else args.profile_mode
+                ),
                 "requests": args.repeats,
                 "warmup_requests": args.warmup_runs,
                 "input_tokens": args.input_tokens,
@@ -584,6 +597,14 @@ def run_profile_workload(
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "workload": workload,
             "run_index": run_index,
+            "execution_mode": args.execution_mode,
+            "profile_mode": args.profile_mode,
+            "profile_scope": (
+                "graph_external_cpu_moe"
+                if args.execution_mode == "compile"
+                and args.profile_mode == "detailed"
+                else args.profile_mode
+            ),
             "input_tokens": len(request_output.prompt_token_ids or ()),
             "output_tokens": len(completion.token_ids),
             "finish_reason": completion.finish_reason,

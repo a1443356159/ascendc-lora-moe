@@ -154,6 +154,9 @@ def render_profile_markdown(summary: dict[str, Any]) -> str:
         "",
         "| Field | Value |",
         "| --- | --- |",
+        f"| Execution mode | {request.get('execution_mode', 'eager')} |",
+        f"| Profile mode | {request.get('profile_mode', 'detailed')} |",
+        f"| Profile scope | {request.get('profile_scope', 'cpu_moe')} |",
         f"| Input tokens | {request['input_tokens']} |",
         f"| Output tokens | {request['output_tokens']} |",
         f"| Request wall | {_format_ms(request['wall_seconds'] * 1000)} |",
@@ -224,6 +227,15 @@ def build_repeated_profile_summary(
     ]
     first = runs[0]
     last = runs[-1]
+    requests = [summary["request"] for summary in summaries]
+    execution_modes = {
+        request.get("execution_mode", "eager") for request in requests
+    }
+    profile_scopes = {
+        request.get("profile_scope", "cpu_moe") for request in requests
+    }
+    if len(execution_modes) != 1 or len(profile_scopes) != 1:
+        raise ValueError("Repeated CPU profile runs must use one profile scope")
     change_fields = (
         "request_wall_ms",
         "ttft_ms",
@@ -238,6 +250,8 @@ def build_repeated_profile_summary(
     )
     return {
         "schema_version": 1,
+        "execution_mode": execution_modes.pop(),
+        "profile_scope": profile_scopes.pop(),
         "repeat_count": len(runs),
         "runs": runs,
         "first_to_last_change_percent": {
@@ -256,6 +270,8 @@ def render_repeated_profile_markdown(comparison: dict[str, Any]) -> str:
             f"The same deterministic request ran {comparison['repeat_count']} times "
             "inside one engine process. Metrics were reset before every request."
         ),
+        f"Execution mode: `{comparison.get('execution_mode', 'eager')}`; "
+        f"profile scope: `{comparison.get('profile_scope', 'cpu_moe')}`.",
         "",
         "## Run comparison",
         "",

@@ -185,6 +185,22 @@ def test_compile_boundary_reuses_a_stable_distinct_output_buffer():
     assert other_shape is not first
 
 
+def test_profiled_compile_copy_reuses_stable_output_and_updates_values():
+    backend = object.__new__(PackedNumaTpCpuMoEBackend)
+    backend._compile_output_buffers = {}
+    hidden_states = torch.empty(1, 8, dtype=torch.bfloat16)
+
+    first = backend.copy_to_compile_output(
+        hidden_states, torch.full((1, 8), 2.0)
+    )
+    second = backend.copy_to_compile_output(
+        hidden_states, torch.full((1, 8), 3.0)
+    )
+
+    assert first is second
+    torch.testing.assert_close(second, torch.full_like(hidden_states, 3.0))
+
+
 def test_compile_boundary_splits_the_outer_opaque_moe_runner_ops():
     # Register the upstream runner ops before constructing representative FX
     # nodes.  The CPU boundary is nested inside these opaque calls at runtime.
@@ -237,17 +253,55 @@ def test_compile_experiment_accepts_observer_free_numa_tp(
     assert CpuMoEOffloadConfig.from_env().compile_experiment
 
 
-def test_compile_experiment_rejects_detailed_observers(tmp_path):
+def test_compile_experiment_accepts_paired_cpu_metrics(tmp_path):
     config = CpuMoEOffloadConfig(
         enabled=True,
         backend="packed_numa_tp",
         compile_experiment=True,
+        collect_phase_metrics=True,
         profile_detailed=True,
         fp32_weights_path=str(tmp_path),
         cpu_set="0-3",
     )
 
-    with pytest.raises(ValueError, match="observers to be disabled"):
+    config.validate_mvp()
+
+
+@pytest.mark.parametrize(
+    ("collect_phase_metrics", "profile_detailed"),
+    ((True, False), (False, True)),
+)
+def test_compile_experiment_rejects_unpaired_cpu_metrics(
+    tmp_path, collect_phase_metrics, profile_detailed
+):
+    config = CpuMoEOffloadConfig(
+        enabled=True,
+        backend="packed_numa_tp",
+        compile_experiment=True,
+        collect_phase_metrics=collect_phase_metrics,
+        profile_detailed=profile_detailed,
+        fp32_weights_path=str(tmp_path),
+        cpu_set="0-3",
+    )
+
+    with pytest.raises(ValueError, match="enabled or disabled together"):
+        config.validate_mvp()
+
+
+@pytest.mark.parametrize("observer", ("log_timings", "worker_trace"))
+def test_compile_experiment_rejects_graph_intrusive_observers(
+    tmp_path, observer
+):
+    config = CpuMoEOffloadConfig(
+        enabled=True,
+        backend="packed_numa_tp",
+        compile_experiment=True,
+        fp32_weights_path=str(tmp_path),
+        cpu_set="0-3",
+        **{observer: True},
+    )
+
+    with pytest.raises(ValueError, match="does not support"):
         config.validate_mvp()
 
 

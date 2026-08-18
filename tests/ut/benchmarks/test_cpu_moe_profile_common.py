@@ -93,6 +93,9 @@ def _backend_snapshot():
 
 def test_profile_summary_accounts_for_request_and_backend_operations():
     request = {
+        "execution_mode": "compile",
+        "profile_mode": "detailed",
+        "profile_scope": "graph_external_cpu_moe",
         "input_tokens": 128,
         "output_tokens": 16,
         "wall_seconds": 0.5,
@@ -134,6 +137,8 @@ def test_profile_summary_accounts_for_request_and_backend_operations():
     assert decode["backend_ms_per_step"] == pytest.approx(12.0)
     markdown = COMMON.render_profile_markdown(summary)
     assert "backend breakdown" in markdown
+    assert "Execution mode | compile" in markdown
+    assert "Profile scope | graph_external_cpu_moe" in markdown
     assert "EngineCore CPU affinity size | 2" in markdown
     assert "CPU MoE worker CPUs allowed | `[0, 48]`" in markdown
     assert "CPU MoE affinity mismatches | 0" in markdown

@@ -1726,3 +1726,37 @@ NPU 6真实验证成功。日志确认`PIECEWISE=1`、完成ACLGraph capture并�
 开启详细observer的最佳`4.320 tok/s/231.470 ms`，吞吐约提高33%、ITL约降低25%；由于observer
 配置不同，该百分比只作为方向性结果，下一步需要compile模式的图外CPU-only detailed profile
 分离CPU MoE与剩余时间。Compile本身耗时20.66秒，engine初始化阶段共45.59秒。
+
+## `exp/cpu-moe-compile-profile`
+
+### `THIS COMMIT` — `feat(moe): profile graph-external CPU offload in compile mode`
+
+目标：在不关闭PIECEWISE compile/ACLGraph的情况下，精确分解图外CPU MoE时间，替代根据旧
+eager profile推算compile模式CPU MoE和non-MoE成本。
+
+主要变化：
+
+- compile配置现在允许phase metrics与detailed backend metrics成对开启；逐调用timing日志和
+  worker trace仍被拒绝，避免图内或调度级observer干扰；
+- `AscendCpuOffloadFusedMoEMethod`在compile+detailed时于外层MoE graph break内测量D2H、
+  CPU backend和H2D，并继续采集W13/W2 GEMM、activation、weighted reduction及scheduler
+  distribution等backend明细；
+- profile路径继续把CPU结果`copy_`到按layer/shape缓存的固定地址NPU buffer，避免重新引入
+  ACLGraph replay悬空地址问题；compile+off的无观测opaque边界保持不变；
+- profile和Prefill curve driver允许`compile+detailed`，但拒绝同时启用worker、tracefs
+  scheduler或NUMA page audit；request及Markdown报告新增execution mode和
+  `graph_external_cpu_moe`范围标记；
+- 新增`docs/cpu-moe-compile-profile.md`，记录设计边界、单engine命令、字段解释和限制。
+
+CPU-only验证：
+
+```text
+CPU MoE与benchmark pytest：195 passed，14 warnings
+compile+detailed profile --print-plan：通过
+Python py_compile、git diff --check：通过
+```
+
+14个warning均为环境既有TorchScript弃用提示。本提交没有启动模型、初始化NPU或运行真实
+ACLGraph；当前环境未安装ruff，因此未执行ruff。下一步由用户在空闲NPU上运行文档中的
+repeat-3详细profile，再与同配置compile/off端到端结果交叉分析observer开销和non-MoE
+剩余时间。

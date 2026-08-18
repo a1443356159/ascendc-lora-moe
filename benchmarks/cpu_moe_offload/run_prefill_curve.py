@@ -129,8 +129,6 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("max-model-len must cover the largest request")
     if args.execution_mode == "compile" and args.numa_backend != "packed_numa_tp":
         raise ValueError("compile execution requires --numa-backend packed_numa_tp")
-    if args.execution_mode == "compile" and args.profile_mode != "off":
-        raise ValueError("compile execution requires --profile-mode off")
     if args.worker and (
         args.worker_backend is None
         or args.worker_threads is None

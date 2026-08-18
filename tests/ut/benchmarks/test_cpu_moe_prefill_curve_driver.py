@@ -103,3 +103,16 @@ def test_matrix_forwards_numa_backend_to_worker(tmp_path: Path):
     assert captured_command is not None
     backend_index = captured_command.index("--numa-backend")
     assert captured_command[backend_index + 1] == "packed_numa_tp"
+
+
+def test_compile_curve_accepts_graph_external_detailed_profile(tmp_path: Path):
+    args = _args(tmp_path)
+    args.execution_mode = "compile"
+    args.profile_mode = "detailed"
+
+    DRIVER.validate_args(args)
+    profile_args = DRIVER.build_worker_profile_args(args)
+    DRIVER.validate_profile_args(profile_args)
+
+    assert profile_args.execution_mode == "compile"
+    assert profile_args.profile_mode == "detailed"

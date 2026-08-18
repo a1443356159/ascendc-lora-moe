@@ -14,8 +14,9 @@ MoE层之间的NPU子图由现有vLLM-Ascend编译和ACLGraph机制处理。每�
 强引用的静态NPU输出buffer；H2D通过`copy_`覆盖该buffer，保证下游ACLGraph capture与replay
 始终读取相同设备地址。
 
-实验默认关闭，仅支持当前`packed_numa_tp`路径。启用时必须关闭phase/backend/worker/
-scheduler/page-audit等observer，避免计时副作用进入编译图或污染端到端结果。
+实验默认关闭，仅支持当前`packed_numa_tp`路径。端到端A/B必须使用`--profile-mode off`关闭
+全部observer。后续分支也支持`--profile-mode detailed`只采集图外CPU MoE phase/backend
+数据；该模式的用途、命令和限制见[Compile模式详细Profile](./cpu-moe-compile-profile.md)。
 
 ## 环境
 

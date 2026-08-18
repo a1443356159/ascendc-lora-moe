@@ -107,6 +107,16 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             self._compile_output_buffers[key] = output
         return output
 
+    def copy_to_compile_output(
+        self,
+        hidden_states: torch.Tensor,
+        output_cpu: torch.Tensor,
+    ) -> torch.Tensor:
+        """Copy a profiled CPU result into the stable ACLGraph output."""
+        output = self._get_compile_output_buffer(hidden_states)
+        output.copy_(output_cpu)
+        return output
+
     def prepare_weights(
         self, w13_weight: torch.Tensor, w2_weight: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:

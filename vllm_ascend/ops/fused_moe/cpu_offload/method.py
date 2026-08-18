@@ -361,6 +361,15 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
             random_scores = torch.rand(topk_ids.shape[0], num_experts, device=topk_ids.device)
             topk_ids = torch.argsort(random_scores, dim=1)[:, : topk_ids.shape[1]].to(topk_ids.dtype)
 
+        if self.config.compile_experiment and self.config.profile_detailed:
+            routed_out = self._apply_profiled_compile_boundary(
+                layer=layer,
+                hidden_states=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+            )
+            return FusedExpertsResult(routed_out=routed_out)
+
         if self.config.compile_experiment:
             forward_from_device = getattr(self.backend, "forward_from_device", None)
             if forward_from_device is None:
@@ -448,6 +457,64 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
                 total_ms,
             )
         return FusedExpertsResult(routed_out=routed_out)
+
+    def _apply_profiled_compile_boundary(
+        self,
+        *,
+        layer: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Profile graph-external CPU MoE while preserving ACLGraph addresses."""
+        phase_metrics = self.phase_metrics
+        if not phase_metrics.enabled or not self.backend_metrics.enabled:
+            raise RuntimeError(
+                "Compiled CPU MoE detailed profiling requires phase and "
+                "backend metrics"
+            )
+        copy_to_compile_output = getattr(
+            self.backend, "copy_to_compile_output", None
+        )
+        if copy_to_compile_output is None:
+            raise RuntimeError(
+                "Configured CPU MoE backend does not provide a stable "
+                "compiled output buffer"
+            )
+
+        total_start = time.perf_counter()
+        d2h_start = total_start
+        hidden_states_cpu = hidden_states.to(device="cpu")
+        topk_ids_cpu = topk_ids.to(device="cpu", dtype=torch.int64)
+        topk_weights_cpu = topk_weights.to(device="cpu", dtype=torch.float32)
+        d2h_ms = (time.perf_counter() - d2h_start) * 1000
+
+        cpu_start = time.perf_counter()
+        self.backend_metrics.bind_layer(layer)
+        output_cpu = self.backend.forward(
+            hidden_states=hidden_states_cpu,
+            topk_ids=topk_ids_cpu,
+            topk_weights=topk_weights_cpu,
+            w13_weight=layer.w13_weight,
+            w2_weight=layer.w2_weight,
+        )
+        cpu_ms = (time.perf_counter() - cpu_start) * 1000
+
+        h2d_start = time.perf_counter()
+        routed_out = copy_to_compile_output(hidden_states, output_cpu)
+        h2d_ms = (time.perf_counter() - h2d_start) * 1000
+        total_ms = (time.perf_counter() - total_start) * 1000
+        active_experts = int(torch.unique(topk_ids_cpu).numel())
+        phase_metrics.record(
+            layer=layer,
+            tokens=int(hidden_states.shape[0]),
+            active_experts=active_experts,
+            d2h_ms=d2h_ms,
+            cpu_ms=cpu_ms,
+            h2d_ms=h2d_ms,
+            total_ms=total_ms,
+        )
+        return routed_out
 
     @staticmethod
     def _validate_runtime_arguments(
