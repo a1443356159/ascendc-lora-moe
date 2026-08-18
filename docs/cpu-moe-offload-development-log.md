@@ -1627,3 +1627,83 @@ Decode GEMM从104.96降到66.19 ms/token，带宽从69.05提高到109.51 GB/s。
 MoE之外路径重新分解。文档明确85.40 ms是包含66.19 ms GEMM的整个backend，
 当前端到端非CPU MoE部分约111 ms/token；稳定约17 ms/token的weighted reduction已成为
 下一个独立瓶颈。本提交仅新增结果文档，不修改运行时代码。
+
+## `exp/cpu-moe-compile-probe`
+
+### `THIS COMMIT` — `perf(moe): probe piecewise compile around CPU offload`
+
+目标：关闭所有CPU MoE profiling后，用最小实验判断vLLM-Ascend PIECEWISE compile/ACLGraph
+能否降低当前单请求Decode约111 ms/token的非CPU-MoE时间，而不让编译器进入CPU kernel或
+捕获跨设备传输。
+
+主要变化：
+
+- 新增默认关闭的`VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT`；仅允许`packed_numa_tp`，并强制
+  phase、detailed、worker trace和逐层timing observer全部关闭；
+- 将完整`D2H -> owner-EP/NUMA-TP CPU MoE -> H2D`注册成
+  `vllm_ascend::cpu_moe_offload_numa_tp`opaque自定义算子。一个边界在图外根据真实M选择
+  Prefill owner路径或Decode NUMA-TP路径，避免Dynamo对动态M的Python分支建图；
+- 自定义边界提供FakeTensor shape/dtype/device契约，返回与NPU hidden state相同的tensor；
+  它不改变C++扩展ABI，因此无需重编轻量CPU扩展；
+- profile runner新增`--execution-mode eager|compile`和`--profile-mode detailed|off`。compile
+  模式使用`PIECEWISE`、仅捕获size 1，并把CPU边界列入`splitting_ops`；
+- Prefill curve driver同步支持execution/profile mode，可在单次模型加载中依次运行
+  128/2048/4096 Prefill并为每个输入继续生成32 token；observer-free曲线同时汇总TTFT、
+  mean ITL、Decode throughput及稳定性；
+- observer-free报告只输出request wall、TTFT、ITL和Decode throughput的逐轮及聚合值，允许
+  相同配置做eager/compile A/B；
+- 完整环境、命令、结果字段、回退判读和限制记录在
+  `docs/cpu-moe-compile-experiment.md`。
+
+CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest：48 passed，14 warnings
+FakeTensor直接调用边界：输出shape/device/dtype契约通过
+profile及单engine三输入curve compile/off --print-plan：通过
+Python py_compile、git diff --check：通过
+```
+
+14个warning均为环境既有TorchScript弃用提示。当前环境没有ruff，因此未执行ruff；遵照仓库
+约束没有启动模型、初始化NPU或执行ACLGraph测试。已知风险是当前Ascend PIECEWISE是否接受
+包含CPU参数和跨设备实现的split op只能由真实NPU集成测试确认；如果平台拒绝该边界，实验
+必须保留根因，不能静默把compile结果当作eager。
+
+下一步：用户在同一空闲NPU、同一CPUSET和同一packed sidecar上分别运行observer-free eager
+与compile命令。优先比较Run 2/3的ITL和tokens/s；首次compile/capture时间只计入启动或预热，
+不与稳定Decode混淆。
+
+首次启动三输入Compile curve时，父进程正确选择`packed_numa_tp`，但worker子进程命令漏传
+`--numa-backend`，使子进程使用默认`packed_numa`并在模型加载前被compile配置校验拒绝。
+修复后matrix driver显式透传NUMA backend；回归测试直接检查生成的worker命令包含
+`--numa-backend packed_numa_tp`。该失败没有启动engine、加载权重或占用NPU。
+
+第二次启动进入`NPUModelRunner`初始化后，被PIECEWISE dispatcher拒绝：显式
+`splitting_ops`只有CPU边界和Ascend追加的MLA/DSA op，覆盖了vLLM默认attention切分点。
+错误虽然同时打印`compilation_mode=3`，但3已经是`VLLM_COMPILE`；实际失败条件是
+`is_attention_compiled_piecewise()`为false。修复改为从当前vLLM `CompilationConfig`取得全部
+默认attention op，保留两个unified KV-cache update切分点，最后追加CPU MoE边界；不再用
+CPU边界覆盖框架默认列表。FakeTensor/配置测试同时断言attention、KV update和CPU三类切分点
+均存在。
+
+第三次启动完成权重加载并进入`profile_cudagraph_memory`，随后在ACLGraph captured stream上
+执行D2H同步拷贝，CANN以`aclrtMemcpy=107030`和`Not allow to synchronize captured-stream`
+拒绝。根因不是设备选择或权重加载，而是vLLM的`vllm::moe_forward`本身已经是opaque custom
+op；新增的`vllm_ascend::cpu_moe_offload_numa_tp`嵌套在其真实实现内，Dynamo外层FX图无法看到
+它，因而此前的splitting op没有形成实际graph break。
+
+修复把`vllm::moe_forward`和`vllm::moe_forward_shared`加入PIECEWISE切分点，使整个MoE runner
+保持eager，杜绝D2H/CPU/H2D路径进入ACLGraph；内层CPU op继续保留为运行时边界及后续细粒度
+拆分基础。代价是当前实验不会捕获MoE内部router/finalize NPU操作，只捕获MoE层之间的NPU
+子图。回归测试显式断言默认attention、KV-cache、两个外层MoE runner和内层CPU边界全部存在。
+
+外层切分修复后的真实NPU 6运行已经完成所有ACLGraph capture，但首次请求在CPU边界D2H处报告
+`507011`。CANN debug plog证明D2H只是同步时暴露此前的异步错误：真正首错是下游
+`AddRmsNormBias` AIVEC kernel发生`The DDR address ... is out of range`，随后model stream进入abort。
+根因是内层CPU边界用`output_cpu.to(NPU)`为每层、每次调用新分配输出；而Ascend
+`ACLGraphWrapper`不复制piecewise子图输入，只记录capture时地址并假定replay地址不变。capture
+期间的CPU输出释放后，下游graph仍重放旧地址，形成use-after-free式设备地址故障。
+
+下一步在同一实验分支让CPU MoE覆盖写回外层`vllm::moe_forward`已经声明为mutable的
+`hidden_states`静态NPU buffer，并返回同一个tensor。不能用额外`synchronize()`掩盖该问题；
+必须从数据流上保证eager边界前后地址稳定。

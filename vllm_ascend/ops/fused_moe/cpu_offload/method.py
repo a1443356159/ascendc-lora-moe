@@ -88,8 +88,11 @@ def validate_cpu_moe_offload_layer(
         raise ValueError(f"CPU MoE offload MVP requires BF16 expert weights, got {layer.params_dtype}")
     if model_config.dtype != torch.bfloat16:
         raise ValueError(f"CPU MoE offload MVP requires BF16 model activations, got {model_config.dtype}")
-    if not model_config.enforce_eager:
-        raise ValueError("CPU MoE offload MVP requires eager execution; set enforce_eager=True")
+    if not model_config.enforce_eager and not config.compile_experiment:
+        raise ValueError(
+            "CPU MoE offload requires eager execution unless the compile "
+            "experiment is explicitly enabled"
+        )
     if getattr(model_config, "enable_return_routed_experts", False):
         raise ValueError("CPU MoE offload MVP does not support returning routed expert IDs")
 
@@ -357,6 +360,22 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
         if enable_force_load_balance:
             random_scores = torch.rand(topk_ids.shape[0], num_experts, device=topk_ids.device)
             topk_ids = torch.argsort(random_scores, dim=1)[:, : topk_ids.shape[1]].to(topk_ids.dtype)
+
+        if self.config.compile_experiment:
+            forward_from_device = getattr(self.backend, "forward_from_device", None)
+            if forward_from_device is None:
+                raise RuntimeError(
+                    "Configured CPU MoE backend does not provide a compiled "
+                    "heterogeneous boundary"
+                )
+            routed_out = forward_from_device(
+                hidden_states=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                w13_weight=layer.w13_weight,
+                w2_weight=layer.w2_weight,
+            )
+            return FusedExpertsResult(routed_out=routed_out)
 
         phase_metrics = getattr(self, "phase_metrics", None)
         collect_phase_metrics = phase_metrics is not None and phase_metrics.enabled

@@ -23,6 +23,9 @@ from vllm_ascend.ops.fused_moe.cpu_offload.config import (
     DEFAULT_DECODE_SPIN_US,
     MAX_DECODE_SPIN_US,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.compile_boundary import (
+    run_numa_tp_boundary,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
@@ -285,3 +288,34 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 node_ids=self.topology.node_ids,
             )
         return output
+
+    def forward_from_device(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run an observer-free CPU MoE call outside compiled NPU subgraphs."""
+        if self.detailed_metrics.enabled or self.detailed_metrics.worker_trace_enabled:
+            raise RuntimeError(
+                "Compiled CPU MoE boundary cannot collect backend metrics"
+            )
+        cpu_ids = list(self.topology.cpu_ids)
+        node_offsets = list(self.topology.node_offsets)
+        if self._tp_w13 is None or self._tp_w2 is None:
+            raise RuntimeError("NUMA-TP weights were not prepared")
+        return run_numa_tp_boundary(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            w13_weight,
+            w2_weight,
+            self._tp_w13,
+            self._tp_w2,
+            cpu_ids,
+            node_offsets,
+            self.decode_threads_per_numa,
+            self.decode_spin_us,
+        )

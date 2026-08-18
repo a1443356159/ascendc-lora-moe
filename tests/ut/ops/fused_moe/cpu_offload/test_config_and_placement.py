@@ -19,8 +19,16 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from vllm.compilation.partition_rules import should_split
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 
+from vllm_ascend.ops.fused_moe.cpu_offload.compile_boundary import (
+    CPU_MOE_BOUNDARY_OP,
+    CPU_MOE_COMPILE_SPLITTING_OPS,
+    MOE_RUNNER_BOUNDARY_OPS,
+    build_cpu_moe_compile_splitting_ops,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.method import validate_cpu_moe_offload_layer
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
@@ -34,6 +42,7 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_CPUSET",
     "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
+    "VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT",
     "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
     "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
     "VLLM_ASCEND_CPU_MOE_WORKER_TRACE",
@@ -104,6 +113,55 @@ def test_config_is_disabled_by_default(monkeypatch: pytest.MonkeyPatch):
     assert CpuMoEOffloadConfig.from_env() == CpuMoEOffloadConfig()
 
 
+def test_compile_boundary_has_fake_shape_contract():
+    with FakeTensorMode():
+        hidden_states = torch.empty(1, 8)
+        topk_ids = torch.empty(1, 2, dtype=torch.int64)
+        topk_weights = torch.empty(1, 2)
+        packed_weight = torch.empty(1)
+        output = torch.ops.vllm_ascend.cpu_moe_offload_numa_tp(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            packed_weight,
+            packed_weight,
+            packed_weight,
+            packed_weight,
+            [0],
+            [0, 1],
+            1,
+            0,
+        )
+
+    assert CPU_MOE_COMPILE_SPLITTING_OPS == (
+        *MOE_RUNNER_BOUNDARY_OPS,
+        CPU_MOE_BOUNDARY_OP,
+    )
+    splitting_ops = build_cpu_moe_compile_splitting_ops()
+    assert "vllm::unified_attention_with_output" in splitting_ops
+    assert "vllm::unified_kv_cache_update" in splitting_ops
+    assert "vllm::moe_forward" in splitting_ops
+    assert "vllm::moe_forward_shared" in splitting_ops
+    assert CPU_MOE_BOUNDARY_OP in splitting_ops
+    assert output.shape == hidden_states.shape
+    assert output.dtype == hidden_states.dtype
+
+
+def test_compile_boundary_splits_the_outer_opaque_moe_runner_ops():
+    # Register the upstream runner ops before constructing representative FX
+    # nodes.  The CPU boundary is nested inside these opaque calls at runtime.
+    from vllm.model_executor.layers.fused_moe.runner import moe_runner  # noqa: F401
+
+    splitting_ops = build_cpu_moe_compile_splitting_ops()
+    graph = torch.fx.Graph()
+    for op_name in ("moe_forward", "moe_forward_shared"):
+        node = graph.call_function(
+            getattr(torch.ops.vllm, op_name).default,
+            args=(),
+        )
+        assert should_split(node, splitting_ops)
+
+
 def test_disabled_config_ignores_inactive_backend_values(monkeypatch: pytest.MonkeyPatch):
     _clear_cpu_moe_env(monkeypatch)
     monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "not_registered")
@@ -126,6 +184,33 @@ def test_enabled_config_reads_phase_metrics_flag(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS", "1")
 
     assert CpuMoEOffloadConfig.from_env().collect_phase_metrics
+
+
+def test_compile_experiment_accepts_observer_free_numa_tp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_numa_tp")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", str(tmp_path))
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_CPUSET", "0-3")
+
+    assert CpuMoEOffloadConfig.from_env().compile_experiment
+
+
+def test_compile_experiment_rejects_detailed_observers(tmp_path):
+    config = CpuMoEOffloadConfig(
+        enabled=True,
+        backend="packed_numa_tp",
+        compile_experiment=True,
+        profile_detailed=True,
+        fp32_weights_path=str(tmp_path),
+        cpu_set="0-3",
+    )
+
+    with pytest.raises(ValueError, match="observers to be disabled"):
+        config.validate_mvp()
 
 
 def test_enabled_config_reads_detailed_profile_flag(monkeypatch: pytest.MonkeyPatch):
@@ -400,3 +485,20 @@ def test_layer_guards_reject_unsupported_mvp_configurations(mutation, overrides,
 
 def test_layer_guards_accept_supported_mvp_configuration():
     _validate_supported_layer(_make_supported_layer())
+
+
+def test_layer_guards_accept_compile_experiment_without_eager():
+    layer = _make_supported_layer()
+    layer.vllm_config.model_config.enforce_eager = False
+    config = CpuMoEOffloadConfig(enabled=True, compile_experiment=True)
+
+    validate_cpu_moe_offload_layer(
+        layer,
+        config,
+        num_experts=128,
+        intermediate_size=768,
+        shared_experts=None,
+        num_shared_experts=0,
+        tid2eid=None,
+        multistream_overlap_gate=False,
+    )

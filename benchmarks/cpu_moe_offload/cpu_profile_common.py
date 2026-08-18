@@ -14,6 +14,86 @@ BUCKET_LABELS = {
 OUTER_PHASES = ("d2h", "cpu", "h2d")
 
 
+def build_latency_only_comparison(
+    requests: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize total performance without enabling CPU MoE observers."""
+    if not requests:
+        raise ValueError("Latency-only comparison requires at least one request")
+
+    def summarize(name: str) -> dict[str, float | None]:
+        values = [
+            float(request[name])
+            for request in requests
+            if request.get(name) is not None
+        ]
+        if not values:
+            return {"mean": None, "median": None, "min": None, "max": None}
+        return {
+            "mean": mean(values),
+            "median": median(values),
+            "min": min(values),
+            "max": max(values),
+        }
+
+    return {
+        "schema_version": 1,
+        "profile_mode": "off",
+        "repeat_count": len(requests),
+        "wall_seconds": summarize("wall_seconds"),
+        "ttft_seconds": summarize("ttft_seconds"),
+        "mean_itl_seconds": summarize("mean_itl_seconds"),
+        "decode_tokens_per_second": summarize("decode_tokens_per_second"),
+        "runs": list(requests),
+    }
+
+
+def render_latency_only_markdown(comparison: dict[str, Any]) -> str:
+    """Render observer-free request metrics for eager/compile comparison."""
+    lines = [
+        "# CPU MoE Observer-free Performance",
+        "",
+        "CPU MoE phase, backend, worker, scheduler, and NUMA-page profiling "
+        "were disabled for these measurements.",
+        "",
+        "| Run | Request | TTFT | Mean ITL | Decode tok/s |",
+        "| ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for request in comparison["runs"]:
+        ttft = request.get("ttft_seconds")
+        itl = request.get("mean_itl_seconds")
+        throughput = request.get("decode_tokens_per_second")
+        ttft_text = "n/a" if ttft is None else f"{ttft:.3f} s"
+        itl_text = "n/a" if itl is None else f"{itl:.3f} s"
+        throughput_text = "n/a" if throughput is None else f"{throughput:.3f}"
+        lines.append(
+            f"| {request['run_index']} | {request['wall_seconds']:.3f} s | "
+            f"{ttft_text} | {itl_text} | {throughput_text} |"
+        )
+    lines.extend(
+        (
+            "",
+            "## Aggregate",
+            "",
+            "| Metric | Mean | Median | Min | Max |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        )
+    )
+    for key, label, unit in (
+        ("wall_seconds", "Request", "s"),
+        ("ttft_seconds", "TTFT", "s"),
+        ("mean_itl_seconds", "Mean ITL", "s"),
+        ("decode_tokens_per_second", "Decode throughput", "tok/s"),
+    ):
+        values = comparison[key]
+        rendered = [
+            "n/a" if values[name] is None else f"{values[name]:.3f} {unit}"
+            for name in ("mean", "median", "min", "max")
+        ]
+        lines.append(f"| {label} | {' | '.join(rendered)} |")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def build_profile_summary(
     request: dict[str, Any],
     phase_metrics: dict[str, Any],

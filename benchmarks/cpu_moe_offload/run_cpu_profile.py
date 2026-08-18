@@ -23,8 +23,10 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from common import build_repeated_token_prompt, calculate_latency_metrics  # noqa: E402
 from cpu_profile_common import (  # noqa: E402
+    build_latency_only_comparison,
     build_profile_summary,
     build_repeated_profile_summary,
+    render_latency_only_markdown,
     render_profile_markdown,
     render_repeated_profile_markdown,
 )
@@ -65,6 +67,24 @@ def parse_args() -> argparse.Namespace:
         help="Unmeasured requests to execute before resetting metrics.",
     )
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--execution-mode",
+        choices=("eager", "compile"),
+        default="eager",
+        help=(
+            "Execution mode. compile enables the experimental PIECEWISE "
+            "CPU MoE graph boundary."
+        ),
+    )
+    parser.add_argument(
+        "--profile-mode",
+        choices=("detailed", "off"),
+        default="detailed",
+        help=(
+            "detailed collects per-layer CPU metrics; off measures only "
+            "request/TTFT/ITL and removes profiling from the hot path."
+        ),
+    )
     parser.add_argument(
         "--cpu-backend",
         choices=(
@@ -207,6 +227,21 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("scheduler-trace-buffer-kb must be at least 1024")
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
+    if args.execution_mode == "compile":
+        if args.profile_mode != "off":
+            raise ValueError("compile execution requires --profile-mode off")
+        if args.cpu_backend != "packed_numa_tp":
+            raise ValueError(
+                "compile execution requires --cpu-backend packed_numa_tp"
+            )
+    if args.profile_mode == "off" and (
+        args.cpu_worker_trace
+        or args.cpu_scheduler_trace
+        or args.cpu_numa_page_audit
+    ):
+        raise ValueError(
+            "profile-mode=off cannot collect worker, scheduler, or NUMA-page traces"
+        )
 
 
 def configure_environment(args: argparse.Namespace) -> None:
@@ -229,8 +264,16 @@ def configure_environment(args: argparse.Namespace) -> None:
         os.environ.pop("VLLM_ASCEND_CPU_MOE_CPUSET", None)
     os.environ["VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS"] = "0"
     os.environ["VLLM_ASCEND_CPU_MOE_LOG_TIMINGS"] = "0"
-    os.environ["VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS"] = "1"
-    os.environ["VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED"] = "1"
+    detailed_profile = args.profile_mode == "detailed"
+    os.environ["VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT"] = (
+        "1" if args.execution_mode == "compile" else "0"
+    )
+    os.environ["VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS"] = (
+        "1" if detailed_profile else "0"
+    )
+    os.environ["VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED"] = (
+        "1" if detailed_profile else "0"
+    )
     os.environ["VLLM_ASCEND_CPU_MOE_WORKER_TRACE"] = (
         "1" if args.cpu_worker_trace else "0"
     )
@@ -242,6 +285,8 @@ def print_plan(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "workload": "p0",
+                "execution_mode": args.execution_mode,
+                "profile_mode": args.profile_mode,
                 "requests": args.repeats,
                 "warmup_requests": args.warmup_runs,
                 "input_tokens": args.input_tokens,
@@ -257,7 +302,7 @@ def print_plan(args: argparse.Namespace) -> None:
                 "cpu_cpuset": args.cpu_cpuset,
                 "resident_npu_experts": 0,
                 "routing_histogram": False,
-                "detailed_backend_timing": True,
+                "detailed_backend_timing": args.profile_mode == "detailed",
                 "worker_trace": args.cpu_worker_trace,
                 "worker_scheduler_attribution": args.cpu_worker_trace,
                 "linux_scheduler_trace": args.cpu_scheduler_trace,
@@ -323,6 +368,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_ASCEND_CPU_MOE_CPUSET",
         "VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS",
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS",
+        "VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT",
         "VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS",
         "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
         "VLLM_ASCEND_CPU_MOE_WORKER_TRACE",
@@ -360,22 +406,33 @@ def create_llm(args: argparse.Namespace):
     """Create one engine that can be reused by one or more profile workloads."""
     from vllm import LLM
 
-    return LLM(
-        model=args.model,
-        tensor_parallel_size=1,
-        pipeline_parallel_size=1,
-        enable_expert_parallel=False,
-        enforce_eager=True,
-        enable_prefix_caching=False,
-        max_num_seqs=1,
-        max_num_batched_tokens=args.max_num_batched_tokens,
-        enable_chunked_prefill=True,
-        max_model_len=args.max_model_len,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        seed=args.seed,
-        disable_log_stats=False,
-        language_model_only=True,
-    )
+    llm_kwargs = {
+        "model": args.model,
+        "tensor_parallel_size": 1,
+        "pipeline_parallel_size": 1,
+        "enable_expert_parallel": False,
+        "enforce_eager": args.execution_mode == "eager",
+        "enable_prefix_caching": False,
+        "max_num_seqs": 1,
+        "max_num_batched_tokens": args.max_num_batched_tokens,
+        "enable_chunked_prefill": True,
+        "max_model_len": args.max_model_len,
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "seed": args.seed,
+        "disable_log_stats": False,
+        "language_model_only": True,
+    }
+    if args.execution_mode == "compile":
+        from vllm_ascend.ops.fused_moe.cpu_offload.compile_boundary import (
+            build_cpu_moe_compile_splitting_ops,
+        )
+
+        llm_kwargs["compilation_config"] = {
+            "cudagraph_mode": "PIECEWISE",
+            "cudagraph_capture_sizes": [1],
+            "splitting_ops": build_cpu_moe_compile_splitting_ops(),
+        }
+    return LLM(**llm_kwargs)
 
 
 def build_profile_workload(
@@ -482,11 +539,17 @@ def run_profile_workload(
             )
         )
     for run_index in range(1, args.repeats + 1):
-        print(f"Run {run_index}/{args.repeats}: resetting metrics", flush=True)
+        action = (
+            "resetting metrics"
+            if args.profile_mode == "detailed"
+            else "starting observer-free request"
+        )
+        print(f"Run {run_index}/{args.repeats}: {action}", flush=True)
         run_dir = output_dir / f"run-{run_index:02d}"
         run_dir.mkdir()
-        llm.apply_model(reset_cpu_moe_phase_metrics)
-        llm.apply_model(reset_cpu_moe_backend_metrics)
+        if args.profile_mode == "detailed":
+            llm.apply_model(reset_cpu_moe_phase_metrics)
+            llm.apply_model(reset_cpu_moe_backend_metrics)
         scheduler_capture = None
         scheduler_capture_metadata = None
         if args.cpu_scheduler_trace:
@@ -531,50 +594,51 @@ def run_profile_workload(
             **latency,
         }
 
-        phase_results = llm.apply_model(snapshot_cpu_moe_phase_metrics)
-        backend_results = llm.apply_model(snapshot_cpu_moe_backend_metrics)
-        runtime_results = llm.apply_model(snapshot_cpu_moe_runtime)
-        if (
-            len(phase_results) != 1
-            or len(backend_results) != 1
-            or len(runtime_results) != 1
-        ):
-            raise RuntimeError("CPU profile requires exactly one worker")
-        phase_metrics = phase_results[0]
-        backend_metrics = backend_results[0]
-        runtime = runtime_results[0]
-        summary = build_profile_summary(
-            request, phase_metrics, backend_metrics, runtime
-        )
-        profile = {
-            "schema_version": 2,
-            "request": request,
-            "runtime": runtime,
-            "phase_metrics": phase_metrics,
-            "backend_metrics": backend_metrics,
-            "summary": summary,
-        }
-        if args.cpu_worker_trace:
-            trace_summary = write_worker_trace_outputs(run_dir, backend_metrics)
-            profile["worker_trace_summary"] = trace_summary
-        if args.cpu_scheduler_trace:
-            if scheduler_capture_metadata is None:
-                raise RuntimeError("scheduler trace capture did not stop cleanly")
-            scheduler_summary = write_scheduler_trace_outputs(
-                run_dir,
-                backend_metrics,
-                run_dir / "scheduler_trace.txt",
-                scheduler_capture_metadata,
-            )
-            profile["scheduler_trace_summary"] = scheduler_summary
         write_json(run_dir / "request.json", request)
-        write_json(run_dir / "cpu_profile.json", profile)
-        (run_dir / "cpu_profile_summary.md").write_text(
-            render_profile_markdown(summary), encoding="utf-8"
-        )
         requests.append(request)
-        profiles.append(profile)
-        summaries.append(summary)
+        if args.profile_mode == "detailed":
+            phase_results = llm.apply_model(snapshot_cpu_moe_phase_metrics)
+            backend_results = llm.apply_model(snapshot_cpu_moe_backend_metrics)
+            runtime_results = llm.apply_model(snapshot_cpu_moe_runtime)
+            if (
+                len(phase_results) != 1
+                or len(backend_results) != 1
+                or len(runtime_results) != 1
+            ):
+                raise RuntimeError("CPU profile requires exactly one worker")
+            phase_metrics = phase_results[0]
+            backend_metrics = backend_results[0]
+            runtime = runtime_results[0]
+            summary = build_profile_summary(
+                request, phase_metrics, backend_metrics, runtime
+            )
+            profile = {
+                "schema_version": 2,
+                "request": request,
+                "runtime": runtime,
+                "phase_metrics": phase_metrics,
+                "backend_metrics": backend_metrics,
+                "summary": summary,
+            }
+            if args.cpu_worker_trace:
+                trace_summary = write_worker_trace_outputs(run_dir, backend_metrics)
+                profile["worker_trace_summary"] = trace_summary
+            if args.cpu_scheduler_trace:
+                if scheduler_capture_metadata is None:
+                    raise RuntimeError("scheduler trace capture did not stop cleanly")
+                scheduler_summary = write_scheduler_trace_outputs(
+                    run_dir,
+                    backend_metrics,
+                    run_dir / "scheduler_trace.txt",
+                    scheduler_capture_metadata,
+                )
+                profile["scheduler_trace_summary"] = scheduler_summary
+            write_json(run_dir / "cpu_profile.json", profile)
+            (run_dir / "cpu_profile_summary.md").write_text(
+                render_profile_markdown(summary), encoding="utf-8"
+            )
+            profiles.append(profile)
+            summaries.append(summary)
         print(
             f"Run {run_index}/{args.repeats}: "
             f"wall={request['wall_seconds']:.3f}s, "
@@ -586,18 +650,27 @@ def run_profile_workload(
     if args.cpu_numa_page_audit:
         capture_page_audit("after_requests")
 
-    comparison = build_repeated_profile_summary(summaries)
+    comparison = (
+        build_repeated_profile_summary(summaries)
+        if args.profile_mode == "detailed"
+        else build_latency_only_comparison(requests)
+    )
     write_json(output_dir / "requests.json", requests)
     write_json(
         output_dir / "cpu_profile.json",
         {
             "schema_version": 3,
             "comparison": comparison,
-            "runs": profiles,
+            "runs": profiles if args.profile_mode == "detailed" else requests,
         },
     )
+    rendered_comparison = (
+        render_repeated_profile_markdown(comparison)
+        if args.profile_mode == "detailed"
+        else render_latency_only_markdown(comparison)
+    )
     (output_dir / "cpu_profile_summary.md").write_text(
-        render_repeated_profile_markdown(comparison), encoding="utf-8"
+        rendered_comparison, encoding="utf-8"
     )
     return {
         "comparison": comparison,

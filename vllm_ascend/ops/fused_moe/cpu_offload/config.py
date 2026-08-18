@@ -44,6 +44,7 @@ class CpuMoEOffloadConfig:
     backend: str = TORCH_REFERENCE_BACKEND
     resident_npu_experts: int = 0
     log_timings: bool = False
+    compile_experiment: bool = False
     collect_phase_metrics: bool = False
     profile_detailed: bool = False
     worker_trace: bool = False
@@ -65,6 +66,9 @@ class CpuMoEOffloadConfig:
             backend=envs.VLLM_ASCEND_CPU_MOE_BACKEND,
             resident_npu_experts=envs.VLLM_ASCEND_CPU_MOE_NUM_NPU_EXPERTS,
             log_timings=envs.VLLM_ASCEND_CPU_MOE_LOG_TIMINGS,
+            compile_experiment=(
+                envs.VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT
+            ),
             collect_phase_metrics=envs.VLLM_ASCEND_CPU_MOE_COLLECT_PHASE_METRICS,
             profile_detailed=envs.VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED,
             worker_trace=envs.VLLM_ASCEND_CPU_MOE_WORKER_TRACE,
@@ -136,6 +140,23 @@ class CpuMoEOffloadConfig:
             raise ValueError(
                 "CPU MoE worker trace requires backend='packed_numa_tp'"
             )
+        if self.compile_experiment:
+            if self.backend != PACKED_NUMA_TP_BACKEND:
+                raise ValueError(
+                    "CPU MoE compile experiment requires "
+                    "backend='packed_numa_tp'"
+                )
+            enabled_observers = (
+                self.log_timings
+                or self.collect_phase_metrics
+                or self.profile_detailed
+                or self.worker_trace
+            )
+            if enabled_observers:
+                raise ValueError(
+                    "CPU MoE compile experiment requires timing, phase, "
+                    "detailed, and worker-trace observers to be disabled"
+                )
         if (
             self.backend
             in (PACKED_NEON_BACKEND, PACKED_NUMA_BACKEND, PACKED_NUMA_TP_BACKEND)

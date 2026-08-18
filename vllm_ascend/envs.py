@@ -156,6 +156,12 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS": lambda: _parse_boolean_flag(
         "VLLM_ASCEND_CPU_MOE_LOG_TIMINGS", "0"
     ),
+    # Experimental graph boundary for CPU MoE offload. Valid values: 0/1;
+    # default: 0. Non-sensitive. When enabled, PIECEWISE compilation must
+    # exclude the complete D2H -> CPU MoE -> H2D boundary from ACLGraph.
+    "VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT": lambda: _parse_boolean_flag(
+        "VLLM_ASCEND_CPU_MOE_COMPILE_EXPERIMENT", "0"
+    ),
     # Whether to collect logical routed-expert frequency statistics. Valid
     # values: 0/1; default: 0. Non-sensitive. Collection adds work to every
     # MoE layer, so it remains opt-in.

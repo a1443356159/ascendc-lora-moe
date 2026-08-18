@@ -36,6 +36,60 @@ def build_curve_point(
         [run["prefill_backend_total_ms"] for run in runs]
     )
     return {
+        "profile_mode": "detailed",
+        "backend": backend,
+        "threads": threads,
+        "input_tokens": input_tokens,
+        "repeat_count": len(runs),
+        "runs": runs,
+        "median": aggregate,
+    }
+
+
+def build_latency_curve_point(
+    *,
+    backend: str,
+    threads: int,
+    input_tokens: int,
+    requests: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a Prefill/Decode point without CPU MoE instrumentation."""
+    if not requests:
+        raise ValueError("Latency curve point requires at least one measured run")
+    runs = []
+    for index, request in enumerate(requests, start=1):
+        runs.append(
+            {
+                "run_index": index,
+                "request_wall_ms": float(request["wall_seconds"]) * 1000,
+                "ttft_ms": _optional_seconds_to_ms(
+                    request.get("ttft_seconds")
+                ),
+                "mean_itl_ms": _optional_seconds_to_ms(
+                    request.get("mean_itl_seconds")
+                ),
+                "decode_tokens_per_second": request.get(
+                    "decode_tokens_per_second"
+                ),
+            }
+        )
+    aggregate = {
+        name: _optional_median(run[name] for run in runs)
+        for name in (
+            "request_wall_ms",
+            "ttft_ms",
+            "mean_itl_ms",
+            "decode_tokens_per_second",
+        )
+    }
+    aggregate["ttft_cov_percent"] = _optional_cov_percent(
+        run["ttft_ms"] for run in runs
+    )
+    aggregate["itl_cov_percent"] = _optional_cov_percent(
+        run["mean_itl_ms"] for run in runs
+    )
+    return {
+        "profile_mode": "off",
         "backend": backend,
         "threads": threads,
         "input_tokens": input_tokens,
@@ -79,6 +133,8 @@ def curve_csv_rows(curve: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def render_curve_markdown(curve: dict[str, Any]) -> str:
+    if all(point.get("profile_mode") == "off" for point in curve["points"]):
+        return _render_latency_curve_markdown(curve)
     lines = [
         "# CPU MoE Prefill Scaling Curve",
         "",
@@ -139,6 +195,40 @@ def render_curve_markdown(curve: dict[str, Any]) -> str:
             "- Scheduler fields are exact for the current owner-NUMA policy; in "
             "Prefill, team/wave fields mean projection shards/task rounds. Node "
             "timings require a rebuilt extension that exposes them.",
+            "",
+        )
+    )
+    return "\n".join(lines)
+
+
+def _render_latency_curve_markdown(curve: dict[str, Any]) -> str:
+    lines = [
+        "# CPU MoE Observer-free Prefill and Decode Curve",
+        "",
+        "Every input size ran in the same engine. CPU MoE profiling was "
+        "disabled; TTFT represents end-to-end Prefill latency and mean ITL "
+        "represents end-to-end Decode latency.",
+        "",
+        "| Input | Backend | Threads | TTFT | Mean ITL | Decode tok/s | "
+        "Request wall | TTFT CoV | ITL CoV |",
+        "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for point in curve["points"]:
+        values = point["median"]
+        lines.append(
+            f"| {point['input_tokens']} | `{point['backend']}` | "
+            f"{point['threads']} | {_format_optional_ms(values['ttft_ms'])} | "
+            f"{_format_optional_ms(values['mean_itl_ms'])} | "
+            f"{_format_optional(values['decode_tokens_per_second'])} | "
+            f"{_format_optional_ms(values['request_wall_ms'])} | "
+            f"{_format_optional(values['ttft_cov_percent'])}% | "
+            f"{_format_optional(values['itl_cov_percent'])}% |"
+        )
+    lines.extend(
+        (
+            "",
+            "Use identical NPU, CPUSET, packed sidecar, warmup, and repeats "
+            "when comparing eager with compile.",
             "",
         )
     )
@@ -215,5 +305,27 @@ def _cov_percent(values: Sequence[float]) -> float:
     return pstdev(values) / average * 100 if average else 0.0
 
 
+def _optional_seconds_to_ms(value: float | None) -> float | None:
+    return None if value is None else float(value) * 1000
+
+
+def _optional_median(values) -> float | None:
+    present = [float(value) for value in values if value is not None]
+    return median(present) if present else None
+
+
+def _optional_cov_percent(values) -> float | None:
+    present = [float(value) for value in values if value is not None]
+    return _cov_percent(present) if present else None
+
+
 def _format_ms(value: float) -> str:
     return f"{value:.3f} ms" if abs(value) < 1000 else f"{value / 1000:.3f} s"
+
+
+def _format_optional_ms(value: float | None) -> str:
+    return "n/a" if value is None else _format_ms(value)
+
+
+def _format_optional(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.3f}"

@@ -100,3 +100,35 @@ def test_curve_summary_sorts_points_and_renders_csv_rows():
     markdown = COMMON.render_curve_markdown(curve)
     assert "CPU MoE Prefill Scaling Curve" in markdown
     assert "packed_numa" in markdown
+
+
+def test_latency_curve_combines_prefill_and_decode_without_backend_metrics():
+    requests = (
+        {
+            "wall_seconds": 4.0,
+            "ttft_seconds": 2.0,
+            "mean_itl_seconds": 0.2,
+            "decode_tokens_per_second": 5.0,
+        },
+        {
+            "wall_seconds": 3.0,
+            "ttft_seconds": 1.5,
+            "mean_itl_seconds": 0.1,
+            "decode_tokens_per_second": 10.0,
+        },
+    )
+
+    point = COMMON.build_latency_curve_point(
+        backend="packed_numa_tp",
+        threads=96,
+        input_tokens=2048,
+        requests=requests,
+    )
+    curve = COMMON.build_curve_summary((point,))
+    markdown = COMMON.render_curve_markdown(curve)
+
+    assert point["profile_mode"] == "off"
+    assert point["median"]["ttft_ms"] == pytest.approx(1750.0)
+    assert point["median"]["mean_itl_ms"] == pytest.approx(150.0)
+    assert point["median"]["decode_tokens_per_second"] == pytest.approx(7.5)
+    assert "Observer-free Prefill and Decode Curve" in markdown

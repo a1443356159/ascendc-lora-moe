@@ -190,6 +190,34 @@ def test_repeated_profile_summary_requires_a_run():
         COMMON.build_repeated_profile_summary([])
 
 
+def test_latency_only_summary_reports_total_performance_without_moe_metrics():
+    requests = [
+        {
+            "run_index": 1,
+            "wall_seconds": 3.0,
+            "ttft_seconds": 1.0,
+            "mean_itl_seconds": 0.5,
+            "decode_tokens_per_second": 2.0,
+        },
+        {
+            "run_index": 2,
+            "wall_seconds": 2.0,
+            "ttft_seconds": 0.8,
+            "mean_itl_seconds": 0.4,
+            "decode_tokens_per_second": 2.5,
+        },
+    ]
+
+    comparison = COMMON.build_latency_only_comparison(requests)
+    markdown = COMMON.render_latency_only_markdown(comparison)
+
+    assert comparison["profile_mode"] == "off"
+    assert comparison["wall_seconds"]["median"] == pytest.approx(2.5)
+    assert comparison["decode_tokens_per_second"]["mean"] == pytest.approx(2.25)
+    assert "CPU MoE Observer-free Performance" in markdown
+    assert "2.500 tok/s" in markdown
+
+
 def test_prefill_only_profile_renders_empty_decode_bucket():
     phase = _phase_snapshot()
     backend = _backend_snapshot()

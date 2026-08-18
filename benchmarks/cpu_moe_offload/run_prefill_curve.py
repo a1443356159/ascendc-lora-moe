@@ -21,6 +21,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from prefill_curve_common import (  # noqa: E402
     build_curve_point,
     build_curve_summary,
+    build_latency_curve_point,
     curve_csv_rows,
     render_curve_markdown,
 )
@@ -58,6 +59,12 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--output-tokens", type=int, default=1)
+    parser.add_argument(
+        "--execution-mode", choices=("eager", "compile"), default="eager"
+    )
+    parser.add_argument(
+        "--profile-mode", choices=("detailed", "off"), default="detailed"
+    )
     parser.add_argument("--warmup-runs", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--max-model-len", type=int, default=8192)
@@ -71,6 +78,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--cpu-cpuset", required=True)
     parser.add_argument("--packed-neon-threads", type=int, default=20)
+    parser.add_argument("--cpu-decode-threads-per-numa", type=int, default=4)
+    parser.add_argument("--cpu-decode-spin-us", type=int, default=5000)
     parser.add_argument(
         "--skip-packed-neon-reference",
         action="store_true",
@@ -118,6 +127,10 @@ def validate_args(args: argparse.Namespace) -> None:
         )
     if args.max_model_len < max(args.input_tokens) + args.output_tokens:
         raise ValueError("max-model-len must cover the largest request")
+    if args.execution_mode == "compile" and args.numa_backend != "packed_numa_tp":
+        raise ValueError("compile execution requires --numa-backend packed_numa_tp")
+    if args.execution_mode == "compile" and args.profile_mode != "off":
+        raise ValueError("compile execution requires --profile-mode off")
     if args.worker and (
         args.worker_backend is None
         or args.worker_threads is None
@@ -152,6 +165,8 @@ def print_plan(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "matrix": build_matrix(args),
+                "execution_mode": args.execution_mode,
+                "profile_mode": args.profile_mode,
                 "output_tokens": args.output_tokens,
                 "warmup_runs": args.warmup_runs,
                 "measured_repeats": args.repeats,
@@ -177,6 +192,8 @@ def build_worker_profile_args(args: argparse.Namespace) -> argparse.Namespace:
         model=args.model,
         input_tokens=max(args.input_tokens),
         output_tokens=args.output_tokens,
+        execution_mode=args.execution_mode,
+        profile_mode=args.profile_mode,
         max_model_len=args.max_model_len,
         max_num_batched_tokens=_resolved_token_budget(args),
         gpu_memory_utilization=args.gpu_memory_utilization,
@@ -185,8 +202,8 @@ def build_worker_profile_args(args: argparse.Namespace) -> argparse.Namespace:
         repeats=args.repeats,
         cpu_backend=args.worker_backend,
         cpu_threads=args.worker_threads,
-        cpu_decode_threads_per_numa=4,
-        cpu_decode_spin_us=5000,
+        cpu_decode_threads_per_numa=args.cpu_decode_threads_per_numa,
+        cpu_decode_spin_us=args.cpu_decode_spin_us,
         cpu_cpuset=(
             args.cpu_cpuset
             if args.worker_backend in ("packed_numa", "packed_numa_tp")
@@ -218,6 +235,8 @@ def run_worker(args: argparse.Namespace) -> int:
             "threads": args.worker_threads,
             "input_tokens": sorted(args.input_tokens),
             "output_tokens": args.output_tokens,
+            "execution_mode": args.execution_mode,
+            "profile_mode": args.profile_mode,
             "warmup_runs_per_input": args.warmup_runs,
             "measured_repeats_per_input": args.repeats,
             "max_num_batched_tokens": profile_args.max_num_batched_tokens,
@@ -247,12 +266,22 @@ def run_worker(args: argparse.Namespace) -> int:
             output_dir=point_dir,
             workload="p0-prefill-curve",
         )
+        point_builder = (
+            build_curve_point
+            if profile_args.profile_mode == "detailed"
+            else build_latency_curve_point
+        )
+        point_values = (
+            {"summaries": result["summaries"]}
+            if profile_args.profile_mode == "detailed"
+            else {"requests": result["requests"]}
+        )
         points.append(
-            build_curve_point(
+            point_builder(
                 backend=args.worker_backend,
                 threads=args.worker_threads,
                 input_tokens=input_tokens,
-                summaries=result["summaries"],
+                **point_values,
             )
         )
         _write_curve_outputs(output_dir, build_curve_summary(points), "case")
@@ -267,6 +296,8 @@ def run_matrix(args: argparse.Namespace) -> int:
         {
             "model": args.model,
             "matrix": matrix,
+            "execution_mode": args.execution_mode,
+            "profile_mode": args.profile_mode,
             "output_tokens": args.output_tokens,
             "warmup_runs": args.warmup_runs,
             "repeats": args.repeats,
@@ -287,8 +318,14 @@ def run_matrix(args: argparse.Namespace) -> int:
             *(str(value) for value in case["input_tokens"]),
             "--numa-threads",
             *(str(value) for value in args.numa_threads),
+            "--numa-backend",
+            args.numa_backend,
             "--output-tokens",
             str(args.output_tokens),
+            "--execution-mode",
+            args.execution_mode,
+            "--profile-mode",
+            args.profile_mode,
             "--warmup-runs",
             str(args.warmup_runs),
             "--repeats",
@@ -303,6 +340,10 @@ def run_matrix(args: argparse.Namespace) -> int:
             str(args.seed),
             "--cpu-cpuset",
             args.cpu_cpuset,
+            "--cpu-decode-threads-per-numa",
+            str(args.cpu_decode_threads_per_numa),
+            "--cpu-decode-spin-us",
+            str(args.cpu_decode_spin_us),
             "--worker-backend",
             case["backend"],
             "--worker-threads",
