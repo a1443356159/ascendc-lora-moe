@@ -112,3 +112,13 @@ TP布局接近100%而owner布局较低，可解释Decode稳定但Prefill跨reque
 
 这是抽样审计，不是对每一个物理页的穷举证明；但它直接查询约6.8万页/阶段，足以发现整套
 shard集中、node映射错误、特定层异常和warmup后大规模迁移。
+
+## 首次真实结果与后续修复
+
+NPU 4运行`20260818T133047Z-p0-in128-out32-r3`后，查询错误为0、worker affinity mismatch
+为0，但四套布局仅约53%--58%本地，且三阶段基本不变。这证明绑核first-touch没有形成严格
+物理placement。完整矩阵和性能分析见结果目录中的`numa_page_audit_summary.md`。
+
+后续`fix/cpu-moe-strict-numa-placement`不再只依赖抽样：加载时给每个expert/shard VMA设置
+持久`MPOL_BIND`，严格迁移并扫描全部物理页；本审计继续用于观察warmup/request之后是否
+漂移。实现和验证命令见[严格NUMA权重摆放](./cpu-moe-strict-numa-placement.md)。

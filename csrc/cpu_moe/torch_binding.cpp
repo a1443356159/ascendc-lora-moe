@@ -10,8 +10,10 @@
 #include "persistent_numa_pool.h"
 
 #include <ATen/ATen.h>
+#include <linux/mempolicy.h>
 #include <omp.h>
 #include <pybind11/pybind11.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <torch/library.h>
 #include <unistd.h>
@@ -21,7 +23,10 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <string>
+#include <system_error>
 #include <tuple>
 #include <vector>
 
@@ -40,6 +45,166 @@ void CheckThreads(int64_t threads) {
 }
 
 constexpr int64_t kUnsampledNumaPage = std::numeric_limits<int64_t>::min();
+constexpr std::size_t kNumaQueryBatchPages = 65536;
+constexpr int kMaxNumaNodeId = 1023;
+
+std::size_t SystemPageSize() {
+  const long page_size = sysconf(_SC_PAGESIZE);
+  TORCH_CHECK(page_size > 0, "Unable to query system page size");
+  return static_cast<std::size_t>(page_size);
+}
+
+std::size_t RoundUpToPage(std::size_t bytes, std::size_t page_size) {
+  TORCH_CHECK(bytes <= std::numeric_limits<std::size_t>::max() - page_size + 1,
+              "CPU MoE tensor is too large for a page-aligned mapping");
+  return (bytes + page_size - 1) / page_size * page_size;
+}
+
+at::Tensor AllocateAnonymousTensorLike(const at::Tensor& source,
+                                       const char* name) {
+  const std::size_t bytes = source.nbytes();
+  TORCH_CHECK(bytes > 0, name, " must not be empty");
+  const std::size_t mapping_bytes = RoundUpToPage(bytes, SystemPageSize());
+  void* mapping = mmap(nullptr, mapping_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  TORCH_CHECK(mapping != MAP_FAILED, "mmap failed for ", name,
+              " bytes=", mapping_bytes, " errno=", errno, " (",
+              std::strerror(errno), ")");
+  try {
+    return at::from_blob(
+        mapping, source.sizes(),
+        [mapping_bytes](void* address) {
+          if (address != nullptr) {
+            (void)munmap(address, mapping_bytes);
+          }
+        },
+        source.options());
+  } catch (...) {
+    (void)munmap(mapping, mapping_bytes);
+    throw;
+  }
+}
+
+void ApplyNumaPolicy(void* address, std::size_t bytes, int node,
+                     unsigned int flags, const char* name, int64_t region) {
+  TORCH_CHECK(node >= 0 && node <= kMaxNumaNodeId,
+              name, " region ", region, " has invalid NUMA node ", node);
+  const std::size_t bits_per_word = sizeof(unsigned long) * 8;
+  const unsigned long maxnode = static_cast<unsigned long>(node + 1);
+  std::vector<unsigned long> nodemask(
+      (maxnode + bits_per_word - 1) / bits_per_word, 0);
+  nodemask[static_cast<std::size_t>(node) / bits_per_word] |=
+      1UL << (static_cast<std::size_t>(node) % bits_per_word);
+#if defined(SYS_mbind)
+  errno = 0;
+  const long result = syscall(
+      SYS_mbind, address, static_cast<unsigned long>(bytes),
+      MPOL_BIND | MPOL_F_STATIC_NODES, nodemask.data(), maxnode, flags);
+  TORCH_CHECK(result == 0, "mbind failed for ", name, " region=", region,
+              " node=", node, " bytes=", bytes, " flags=", flags,
+              " errno=", errno, " (", std::strerror(errno), ")");
+#else
+  TORCH_CHECK(false, "mbind is not available on this Linux build");
+#endif
+}
+
+void BindTensorRegions(const at::Tensor& tensor,
+                       const std::vector<int>& expected_nodes,
+                       unsigned int flags, const char* name) {
+  TORCH_CHECK(!expected_nodes.empty(), name,
+              " requires at least one NUMA region");
+  const std::size_t page_size = SystemPageSize();
+  const std::uintptr_t begin =
+      reinterpret_cast<std::uintptr_t>(tensor.data_ptr());
+  TORCH_CHECK(begin % page_size == 0, name,
+              " strict NUMA storage must be page aligned");
+  const std::size_t bytes = tensor.nbytes();
+  TORCH_CHECK(bytes % expected_nodes.size() == 0, name,
+              " bytes must divide evenly across NUMA regions");
+  const std::size_t region_bytes = bytes / expected_nodes.size();
+  TORCH_CHECK(region_bytes > 0 && region_bytes % page_size == 0, name,
+              " NUMA regions must contain a positive whole number of pages; "
+              "region_bytes=", region_bytes, " page_size=", page_size);
+  for (std::size_t region = 0; region < expected_nodes.size(); ++region) {
+    ApplyNumaPolicy(
+        reinterpret_cast<void*>(begin + region * region_bytes), region_bytes,
+        expected_nodes[region], flags, name, static_cast<int64_t>(region));
+  }
+}
+
+int64_t VerifyTensorRegions(const at::Tensor& tensor,
+                            const std::vector<int>& expected_nodes,
+                            const char* name) {
+  const std::size_t page_size = SystemPageSize();
+  const std::uintptr_t begin =
+      reinterpret_cast<std::uintptr_t>(tensor.data_ptr());
+  const std::size_t bytes = tensor.nbytes();
+  TORCH_CHECK(begin % page_size == 0 && bytes % expected_nodes.size() == 0,
+              name, " has invalid strict NUMA region alignment");
+  const std::size_t region_bytes = bytes / expected_nodes.size();
+  TORCH_CHECK(region_bytes % page_size == 0, name,
+              " strict NUMA region is not page aligned");
+  const std::size_t pages_per_region = region_bytes / page_size;
+  int64_t checked_pages = 0;
+  int64_t remote_pages = 0;
+  int64_t error_pages = 0;
+  int first_bad_status = 0;
+  int64_t first_bad_region = -1;
+
+#if defined(SYS_move_pages)
+  std::vector<void*> pages;
+  std::vector<int> statuses;
+  pages.reserve(kNumaQueryBatchPages);
+  statuses.reserve(kNumaQueryBatchPages);
+  for (std::size_t region = 0; region < expected_nodes.size(); ++region) {
+    const std::uintptr_t region_begin = begin + region * region_bytes;
+    for (std::size_t page_begin = 0; page_begin < pages_per_region;
+         page_begin += kNumaQueryBatchPages) {
+      const std::size_t count =
+          std::min(kNumaQueryBatchPages, pages_per_region - page_begin);
+      pages.resize(count);
+      statuses.assign(count, 0);
+      for (std::size_t index = 0; index < count; ++index) {
+        pages[index] = reinterpret_cast<void*>(
+            region_begin + (page_begin + index) * page_size);
+      }
+      errno = 0;
+      const long result = syscall(
+          SYS_move_pages, 0, static_cast<unsigned long>(count), pages.data(),
+          nullptr, statuses.data(), 0);
+      TORCH_CHECK(result == 0, "move_pages verification failed for ", name,
+                  " region=", region, " errno=", errno, " (",
+                  std::strerror(errno), ")");
+      for (const int status : statuses) {
+        ++checked_pages;
+        if (status < 0) {
+          ++error_pages;
+        } else if (status != expected_nodes[region]) {
+          ++remote_pages;
+        } else {
+          continue;
+        }
+        if (first_bad_region < 0) {
+          first_bad_region = static_cast<int64_t>(region);
+          first_bad_status = status;
+        }
+      }
+    }
+  }
+#else
+  TORCH_CHECK(false, "move_pages is not available on this Linux build");
+#endif
+  TORCH_CHECK(remote_pages == 0 && error_pages == 0,
+              name, " strict NUMA verification failed: checked_pages=",
+              checked_pages, " remote_pages=", remote_pages,
+              " error_pages=", error_pages, " first_bad_region=",
+              first_bad_region, " expected_node=",
+              first_bad_region >= 0
+                  ? expected_nodes[static_cast<std::size_t>(first_bad_region)]
+                  : -1,
+              " first_bad_status=", first_bad_status);
+  return checked_pages;
+}
 
 void CopyContiguousPartition(const float* source, float* destination,
                              int64_t elements, int partition,
@@ -331,12 +496,13 @@ std::tuple<at::Tensor, at::Tensor> PackWeightsNumaTp(
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-RehomePrepackedWeightsNuma(const at::Tensor& owner_w13,
-                           const at::Tensor& owner_w2,
-                           const at::Tensor& numa_tp_w13,
-                           const at::Tensor& numa_tp_w2,
-                           at::IntArrayRef cpu_ids,
-                           at::IntArrayRef node_offsets) {
+StrictRehomePrepackedWeightsNuma(const at::Tensor& owner_w13,
+                                 const at::Tensor& owner_w2,
+                                 const at::Tensor& numa_tp_w13,
+                                 const at::Tensor& numa_tp_w2,
+                                 at::IntArrayRef cpu_ids,
+                                 at::IntArrayRef node_offsets,
+                                 at::IntArrayRef numa_node_ids) {
   CheckCpuFloatContiguous(owner_w13, "owner_w13");
   CheckCpuFloatContiguous(owner_w2, "owner_w2");
   CheckCpuFloatContiguous(numa_tp_w13, "numa_tp_w13");
@@ -363,27 +529,51 @@ RehomePrepackedWeightsNuma(const at::Tensor& owner_w13,
   TORCH_CHECK(numa_tp_w13.size(0) == topology.NodeCount() &&
                   numa_tp_w2.size(0) == topology.NodeCount(),
               "NUMA-TP leading dimension must match runtime node count");
+  TORCH_CHECK(numa_node_ids.size() ==
+                  static_cast<std::size_t>(topology.NodeCount()),
+              "physical NUMA node IDs must match runtime node count");
+  std::vector<int> physical_nodes;
+  physical_nodes.reserve(numa_node_ids.size());
+  for (const int64_t node : numa_node_ids) {
+    TORCH_CHECK(node >= 0 && node <= kMaxNumaNodeId,
+                "physical NUMA node ID is outside the supported range: ",
+                node);
+    physical_nodes.push_back(static_cast<int>(node));
+  }
+  std::vector<int> sorted_nodes = physical_nodes;
+  std::sort(sorted_nodes.begin(), sorted_nodes.end());
+  TORCH_CHECK(std::adjacent_find(sorted_nodes.begin(), sorted_nodes.end()) ==
+                  sorted_nodes.end(),
+              "physical NUMA node IDs must be unique");
 
-  // Safetensors supplies file-backed source mappings.  Allocate anonymous
-  // runtime tensors and discard any reusable allocator pages before the
-  // topology-bound workers write them.  The writes below are the first touch
-  // which establishes deterministic physical NUMA placement for this process.
+  // Safetensors supplies file-backed source mappings. Allocate independent,
+  // page-aligned anonymous mappings so every owner expert and NUMA-TP shard
+  // can carry a persistent MPOL_BIND policy. CPU affinity plus first-touch is
+  // only a preference and may silently fall back to remote nodes under local
+  // pressure; the policy and post-copy strict migration below make placement
+  // an enforced invariant instead.
   at::Tensor local_owner_w13 =
-      at::empty(owner_w13.sizes(), owner_w13.options());
-  at::Tensor local_owner_w2 = at::empty(owner_w2.sizes(), owner_w2.options());
+      AllocateAnonymousTensorLike(owner_w13, "owner_w13");
+  at::Tensor local_owner_w2 =
+      AllocateAnonymousTensorLike(owner_w2, "owner_w2");
   at::Tensor local_numa_tp_w13 =
-      at::empty(numa_tp_w13.sizes(), numa_tp_w13.options());
+      AllocateAnonymousTensorLike(numa_tp_w13, "numa_tp_w13");
   at::Tensor local_numa_tp_w2 =
-      at::empty(numa_tp_w2.sizes(), numa_tp_w2.options());
-  DropPagesForFirstTouch(local_owner_w13.data_ptr(),
-                         local_owner_w13.nbytes());
-  DropPagesForFirstTouch(local_owner_w2.data_ptr(), local_owner_w2.nbytes());
-  DropPagesForFirstTouch(local_numa_tp_w13.data_ptr(),
-                         local_numa_tp_w13.nbytes());
-  DropPagesForFirstTouch(local_numa_tp_w2.data_ptr(),
-                         local_numa_tp_w2.nbytes());
+      AllocateAnonymousTensorLike(numa_tp_w2, "numa_tp_w2");
 
   const int64_t experts = owner_w13.size(0);
+  std::vector<int> owner_nodes;
+  owner_nodes.reserve(static_cast<std::size_t>(experts));
+  for (int64_t expert = 0; expert < experts; ++expert) {
+    owner_nodes.push_back(
+        physical_nodes[static_cast<std::size_t>(expert) %
+                       physical_nodes.size()]);
+  }
+  BindTensorRegions(local_owner_w13, owner_nodes, 0, "owner_w13");
+  BindTensorRegions(local_owner_w2, owner_nodes, 0, "owner_w2");
+  BindTensorRegions(local_numa_tp_w13, physical_nodes, 0, "numa_tp_w13");
+  BindTensorRegions(local_numa_tp_w2, physical_nodes, 0, "numa_tp_w2");
+
   const int64_t owner_w13_expert_elements = owner_w13.numel() / experts;
   const int64_t owner_w2_expert_elements = owner_w2.numel() / experts;
   const int64_t tp_w13_node_elements =
@@ -437,6 +627,28 @@ RehomePrepackedWeightsNuma(const at::Tensor& owner_w13,
                             tp_w2_destination + tp_w2_offset,
                             tp_w2_node_elements, local_rank, node_threads);
   });
+
+  // Re-apply the persistent policy with MOVE|STRICT after every page has
+  // become resident. This converts any best-effort allocation fallback into
+  // an explicit load failure, and repairs pages which could be migrated.
+  constexpr unsigned int kStrictMoveFlags = MPOL_MF_MOVE | MPOL_MF_STRICT;
+  BindTensorRegions(local_owner_w13, owner_nodes, kStrictMoveFlags,
+                    "owner_w13");
+  BindTensorRegions(local_owner_w2, owner_nodes, kStrictMoveFlags,
+                    "owner_w2");
+  BindTensorRegions(local_numa_tp_w13, physical_nodes, kStrictMoveFlags,
+                    "numa_tp_w13");
+  BindTensorRegions(local_numa_tp_w2, physical_nodes, kStrictMoveFlags,
+                    "numa_tp_w2");
+
+  // mbind failures are reported by region, while this full page walk protects
+  // against partial kernel migration and future API regressions before the
+  // tensors become visible to the inference backend.
+  (void)VerifyTensorRegions(local_owner_w13, owner_nodes, "owner_w13");
+  (void)VerifyTensorRegions(local_owner_w2, owner_nodes, "owner_w2");
+  (void)VerifyTensorRegions(local_numa_tp_w13, physical_nodes,
+                            "numa_tp_w13");
+  (void)VerifyTensorRegions(local_numa_tp_w2, physical_nodes, "numa_tp_w2");
 
   return {local_owner_w13, local_owner_w2, local_numa_tp_w13,
           local_numa_tp_w2};
@@ -572,9 +784,10 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
       "cpu_moe_pack_weights_numa_tp(Tensor w13_weight, Tensor w2_weight, "
       "int[] cpu_ids, int[] node_offsets) -> (Tensor, Tensor)");
   ops.def(
-      "cpu_moe_rehome_prepacked_weights_numa(Tensor owner_w13, Tensor "
+      "cpu_moe_strict_rehome_prepacked_weights_numa(Tensor owner_w13, Tensor "
       "owner_w2, Tensor numa_tp_w13, Tensor numa_tp_w2, int[] cpu_ids, "
-      "int[] node_offsets) -> (Tensor, Tensor, Tensor, Tensor)");
+      "int[] node_offsets, int[] numa_node_ids) -> "
+      "(Tensor, Tensor, Tensor, Tensor)");
   ops.def(
       "cpu_moe_sample_tensor_numa_nodes(Tensor tensor, int[] region_offsets, "
       "int samples_per_region) -> Tensor");
@@ -589,8 +802,8 @@ TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
            &vllm_ascend::cpu_moe::PackWeightNuma);
   ops.impl("cpu_moe_pack_weights_numa_tp",
            &vllm_ascend::cpu_moe::PackWeightsNumaTp);
-  ops.impl("cpu_moe_rehome_prepacked_weights_numa",
-           &vllm_ascend::cpu_moe::RehomePrepackedWeightsNuma);
+  ops.impl("cpu_moe_strict_rehome_prepacked_weights_numa",
+           &vllm_ascend::cpu_moe::StrictRehomePrepackedWeightsNuma);
   ops.impl("cpu_moe_sample_tensor_numa_nodes",
            &vllm_ascend::cpu_moe::SampleTensorNumaNodes);
   ops.impl("cpu_moe_packed_gemm", &vllm_ascend::cpu_moe::PackedGemm);

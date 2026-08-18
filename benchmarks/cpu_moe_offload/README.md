@@ -634,6 +634,13 @@ To reuse one engine while measuring the current `packed_numa_tp` backend with
 an offline packed sidecar, select that backend explicitly and skip the legacy
 reference engine:
 
+The offline runtime now requires strict NUMA placement. Every owner expert and
+TP shard receives a persistent `MPOL_BIND` policy, is migrated with strict
+checking, and has every resident page verified before model loading continues.
+The sidecar file cache is advised away before and after each layer. Existing
+sidecars remain compatible, but the optional CPU extension must be rebuilt.
+See [the strict placement design](../../docs/cpu-moe-strict-numa-placement.md).
+
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=3
 export OMP_NUM_THREADS=1

@@ -32,6 +32,7 @@ from vllm_ascend.ops.fused_moe.cpu_offload.numa_page_audit import (
     audit_tensor_numa_placement,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.packed_weights import (
+    evict_packed_expert_layer_file_cache,
     load_packed_expert_layer,
 )
 
@@ -56,7 +57,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             name
             for name in (
                 "cpu_moe_pack_weights_numa_tp",
-                "cpu_moe_rehome_prepacked_weights_numa",
+                "cpu_moe_strict_rehome_prepacked_weights_numa",
                 "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
             )
             if not hasattr(torch.ops._C_ascend, name)
@@ -112,6 +113,9 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         source_model_path: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Load packed sources and establish process-local NUMA placement."""
+        preload_cache_evicted = evict_packed_expert_layer_file_cache(
+            sidecar_path, layer_index
+        )
         mapped_weights = load_packed_expert_layer(
             sidecar_path,
             layer_index,
@@ -123,11 +127,16 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         )
         cpu_ids = list(self.topology.cpu_ids)
         node_offsets = list(self.topology.node_offsets)
+        numa_node_ids = list(self.topology.node_ids)
         relocation_started = time.perf_counter()
         owner_w13, owner_w2, self._tp_w13, self._tp_w2 = (
-            torch.ops._C_ascend.cpu_moe_rehome_prepacked_weights_numa(
-                *mapped_weights, cpu_ids, node_offsets
+            torch.ops._C_ascend.cpu_moe_strict_rehome_prepacked_weights_numa(
+                *mapped_weights, cpu_ids, node_offsets, numa_node_ids
             )
+        )
+        del mapped_weights
+        postcopy_cache_evicted = evict_packed_expert_layer_file_cache(
+            sidecar_path, layer_index
         )
         self._owner_w13 = owner_w13
         self._owner_w2 = owner_w2
@@ -137,13 +146,17 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             for tensor in (owner_w13, owner_w2, self._tp_w13, self._tp_w2)
         )
         logger.info(
-            "CPU MoE layer %d restored %.2f GiB of prepacked weights to "
-            "%d NUMA nodes in %.3f seconds (%.2f GiB/s)",
+            "CPU MoE layer %d strictly restored and verified %.2f GiB of "
+            "prepacked weights on %d NUMA nodes in %.3f seconds "
+            "(%.2f GiB/s, source_cache_evicted_before=%s, "
+            "source_cache_evicted_after=%s)",
             layer_index,
             relocated_bytes / 2**30,
             self.topology.node_count,
             relocation_seconds,
             relocated_bytes / max(relocation_seconds, 1e-9) / 2**30,
+            preload_cache_evicted,
+            postcopy_cache_evicted,
         )
         executor_stats = (
             torch.ops._C_ascend.cpu_moe_init_persistent_numa_executor(

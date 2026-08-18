@@ -639,3 +639,33 @@ def load_packed_expert_layer(
             layer_file.get_tensor(name)
             for name in (OWNER_W13, OWNER_W2, NUMA_TP_W13, NUMA_TP_W2)
         )  # type: ignore[return-value]
+
+
+def evict_packed_expert_layer_file_cache(
+    sidecar_path: str | os.PathLike[str], layer_index: int
+) -> bool:
+    """Advise Linux that a copied packed layer no longer needs page cache."""
+    if not hasattr(os, "posix_fadvise") or not hasattr(
+        os, "POSIX_FADV_DONTNEED"
+    ):
+        return False
+    root = Path(sidecar_path).expanduser().resolve()
+    layer_path = (
+        root / PACKED_LAYER_FILE_TEMPLATE.format(layer_index=layer_index)
+    ).resolve()
+    try:
+        layer_path.relative_to(root)
+    except ValueError as error:
+        raise ValueError(
+            f"Packed CPU expert layer escapes its root: {layer_path}"
+        ) from error
+    if not layer_path.is_file():
+        raise ValueError(
+            f"Packed CPU expert layer file does not exist: {layer_path}"
+        )
+    descriptor = os.open(layer_path, os.O_RDONLY)
+    try:
+        os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+    finally:
+        os.close(descriptor)
+    return True

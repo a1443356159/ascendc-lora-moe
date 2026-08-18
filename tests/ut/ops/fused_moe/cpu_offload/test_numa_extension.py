@@ -84,7 +84,7 @@ def _require_numa_tp_extension() -> None:
         name
         for name in (
             "cpu_moe_pack_weights_numa_tp",
-            "cpu_moe_rehome_prepacked_weights_numa",
+            "cpu_moe_strict_rehome_prepacked_weights_numa",
             "cpu_moe_sample_tensor_numa_nodes",
             "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
         )
@@ -98,18 +98,37 @@ def _unpack_rows(packed: torch.Tensor) -> torch.Tensor:
     return packed.permute(0, 2, 1).reshape(packed.shape[0] * 4, packed.shape[1])
 
 
+def _physical_node_ids(
+    cpu_ids: list[int], node_offsets: list[int]
+) -> list[int]:
+    nodes = []
+    for offset in node_offsets[:-1]:
+        cpu = cpu_ids[offset]
+        node_paths = list(
+            Path(f"/sys/devices/system/cpu/cpu{cpu}").glob("node[0-9]*")
+        )
+        assert len(node_paths) == 1
+        nodes.append(int(node_paths[0].name.removeprefix("node")))
+    return nodes
+
+
 def test_rehome_prepacked_weights_preserves_values_and_replaces_storage() -> None:
     _require_numa_tp_extension()
     cpu_ids, node_offsets, _ = _available_test_cpus()
+    node_ids = _physical_node_ids(cpu_ids, node_offsets)
     generator = torch.Generator().manual_seed(20260818)
-    owner_w13 = torch.randn(4, 6, 8, 4, generator=generator)
-    owner_w2 = torch.randn(4, 2, 12, 4, generator=generator)
-    tp_w13 = torch.randn(2, 4, 3, 8, 4, generator=generator)
-    tp_w2 = torch.randn(2, 4, 2, 6, 4, generator=generator)
+    # Every owner expert and leading TP shard occupies whole pages so each
+    # region can carry an independent Linux mbind policy.
+    owner_w13 = torch.randn(4, 1, 256, 4, generator=generator)
+    owner_w2 = torch.randn(4, 1, 256, 4, generator=generator)
+    tp_w13 = torch.randn(2, 4, 1, 128, 4, generator=generator)
+    tp_w2 = torch.randn(2, 4, 1, 128, 4, generator=generator)
     sources = (owner_w13, owner_w2, tp_w13, tp_w2)
 
-    relocated = torch.ops._C_ascend.cpu_moe_rehome_prepacked_weights_numa(
-        *sources, cpu_ids, node_offsets
+    relocated = (
+        torch.ops._C_ascend.cpu_moe_strict_rehome_prepacked_weights_numa(
+            *sources, cpu_ids, node_offsets, node_ids
+        )
     )
 
     assert len(relocated) == len(sources)
@@ -118,19 +137,71 @@ def test_rehome_prepacked_weights_preserves_values_and_replaces_storage() -> Non
         assert actual.is_contiguous()
         assert actual.data_ptr() != source.data_ptr()
 
+    owner_expected = [node_ids[index % len(node_ids)] for index in range(4)]
+    for tensor in relocated[:2]:
+        statuses = torch.ops._C_ascend.cpu_moe_sample_tensor_numa_nodes(
+            tensor,
+            [index * tensor.numel() // 4 for index in range(5)],
+            1,
+        )
+        assert statuses[:, 0].tolist() == owner_expected
+    for tensor in relocated[2:]:
+        statuses = torch.ops._C_ascend.cpu_moe_sample_tensor_numa_nodes(
+            tensor,
+            [index * tensor.numel() // 2 for index in range(3)],
+            1,
+        )
+        assert statuses[:, 0].tolist() == node_ids
+
 
 def test_rehome_prepacked_weights_rejects_wrong_tp_node_count() -> None:
     _require_numa_tp_extension()
     cpu_ids, node_offsets, _ = _available_test_cpus()
+    node_ids = _physical_node_ids(cpu_ids, node_offsets)
 
     with pytest.raises(RuntimeError, match="leading dimension"):
-        torch.ops._C_ascend.cpu_moe_rehome_prepacked_weights_numa(
+        torch.ops._C_ascend.cpu_moe_strict_rehome_prepacked_weights_numa(
             torch.empty(4, 6, 8, 4),
             torch.empty(4, 2, 12, 4),
             torch.empty(1, 4, 3, 8, 4),
             torch.empty(1, 4, 2, 6, 4),
             cpu_ids,
             node_offsets,
+            node_ids,
+        )
+
+
+def test_strict_rehome_rejects_duplicate_physical_nodes() -> None:
+    _require_numa_tp_extension()
+    cpu_ids, node_offsets, _ = _available_test_cpus()
+    node_ids = _physical_node_ids(cpu_ids, node_offsets)
+
+    with pytest.raises(RuntimeError, match="must be unique"):
+        torch.ops._C_ascend.cpu_moe_strict_rehome_prepacked_weights_numa(
+            torch.empty(4, 1, 256, 4),
+            torch.empty(4, 1, 256, 4),
+            torch.empty(2, 4, 1, 128, 4),
+            torch.empty(2, 4, 1, 128, 4),
+            cpu_ids,
+            node_offsets,
+            [node_ids[0], node_ids[0]],
+        )
+
+
+def test_strict_rehome_rejects_non_page_aligned_regions() -> None:
+    _require_numa_tp_extension()
+    cpu_ids, node_offsets, _ = _available_test_cpus()
+    node_ids = _physical_node_ids(cpu_ids, node_offsets)
+
+    with pytest.raises(RuntimeError, match="whole number of pages"):
+        torch.ops._C_ascend.cpu_moe_strict_rehome_prepacked_weights_numa(
+            torch.empty(4, 1, 8, 4),
+            torch.empty(4, 1, 8, 4),
+            torch.empty(2, 4, 1, 8, 4),
+            torch.empty(2, 4, 1, 8, 4),
+            cpu_ids,
+            node_offsets,
+            node_ids,
         )
 
 

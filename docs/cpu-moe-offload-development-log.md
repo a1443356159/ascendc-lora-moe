@@ -1526,3 +1526,54 @@ Python compileall、profile --print-plan、git diff --check：通过
 仓库约束没有重编optional extension、没有启动模型或NPU测试。已知限制：这是均匀抽样而非
 扫描全部页面；容器若禁止`move_pages`会明确以errno失败，不能静默输出伪造的local ratio。
 下一步由用户重编扩展并执行文档中的单engine三阶段审计命令。
+
+用户随后在NPU 4、CPUSET `0-95,120-191`、96个persistent worker、每node 4个Decode worker
+下完成`20260818T133047Z-p0-in128-out32-r3`。页查询错误为0且96个worker affinity mismatch
+为0，但after-load四套布局本地率仅为`57.454%/53.011%/53.158%/52.520%`；请求结束后仍为
+`57.845%/52.759%/54.362%/53.664%`。expected→actual矩阵显示node 2/6/7大量回退到其他
+node，证明旧first-touch只是本地优先而非严格放置。
+
+稳定Run 2/3的Prefill backend约`1.08--1.09 s`、Decode backend约`124 ms/token`、Decode
+GEMM约`105 ms/token`、最低权重带宽约`69 GB/s`。CPU backend没有相对前一轮明显回退，但
+当前数据仍混入约一半远端页，不能作为正确local placement上限。
+
+## `fix/cpu-moe-strict-numa-placement`
+
+### `THIS COMMIT` — `fix(moe): enforce strict NUMA weight placement`
+
+目标：把离线packed运行时权重的NUMA归属从可回退first-touch升级为持久、可验证的加载不变量；
+错误布局必须阻止engine启动，不能继续产生不可解释的带宽数据。
+
+主要变化：
+
+- 四套runtime权重改用独立page-aligned匿名mmap storage，不再依赖PyTorch allocator复用页；
+- owner布局按`expert_id % node_count`、TP布局按首维shard，对每个完整region设置绝对Linux
+  node的`MPOL_BIND | MPOL_F_STATIC_NODES`；
+- persistent worker复制后再次执行`MPOL_MF_MOVE | MPOL_MF_STRICT`，把可能的本地分配回退
+  收敛为显式迁移或带tensor/region/node/errno的加载失败；
+- 扩展分批查询每一个4 KiB物理页，任何remote或error均拒绝返回权重；新ABI名为
+  `cpu_moe_strict_rehome_prepacked_weights_numa`，旧`.so`会明确要求重编；
+- 每层sidecar在映射前和复制后调用`posix_fadvise(POSIX_FADV_DONTNEED)`，减少219 GiB
+  file page cache与约218 GiB匿名runtime权重争抢本地node；
+- 已有CPU MoE模式继续保留worker affinity并跳过Ascend整进程`migratepages`；没有新增配置
+  开关，离线`packed_numa_tp`默认即为严格模式；
+- packed artifact格式不变，不需要重新转换；设计、构建、NPU 4验证和失败判读记录在
+  `docs/cpu-moe-strict-numa-placement.md`。
+
+CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest：213 passed，16 skipped，14 warnings
+torch_binding.cpp -Wall -Wextra -Werror（屏蔽Torch header既有unused-parameter）：通过
+Python compileall：通过
+```
+
+遵照仓库约束，本轮未重编optional CPU extension、未加载完整模型、未启动NPU测试。新增C++
+数值与真实物理页测试包含在16个skip中，将在用户重编后执行；真实验收要求四套layout在
+after-load、warmup和requests三个阶段均接近100%本地。14个warning均为环境既有
+TorchScript弃用提示。已知代价是启动阶段对约五千七百万页做全量查询，并可能为纠正远端页
+执行迁移；request热路径没有新增检查或系统调用。
+
+下一步：用户重编轻量扩展，先跑strict rehome CPU测试，再用NPU 4相同命令执行三阶段页审计
+和三轮性能profile。若严格`mbind`明确报告某node容量不足，再评估INT8；不得回退到静默远端
+布局。

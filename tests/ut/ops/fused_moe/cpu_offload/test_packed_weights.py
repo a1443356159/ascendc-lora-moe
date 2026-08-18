@@ -34,6 +34,7 @@ from vllm_ascend.ops.fused_moe.cpu_offload.packed_weights import (
     PACKED_KERNEL_LAYOUT_VERSION,
     PACKED_SIDECAR_MANIFEST,
     convert_fp32_sidecar_to_packed_numa_tp,
+    evict_packed_expert_layer_file_cache,
     load_packed_expert_layer,
     pack_output_blocks,
     pack_weights_numa_tp,
@@ -220,6 +221,26 @@ def test_conversion_persists_both_layouts_and_loads_without_repacking(tmp_path):
     }
 
 
+def test_packed_layer_cache_eviction_advises_entire_file(tmp_path, monkeypatch):
+    packed = tmp_path / "packed"
+    packed.mkdir()
+    layer_path = packed / "layer-000.safetensors"
+    layer_path.write_bytes(b"packed")
+    calls = []
+
+    monkeypatch.setattr(
+        os,
+        "posix_fadvise",
+        lambda descriptor, offset, length, advice: calls.append(
+            (descriptor, offset, length, advice)
+        ),
+    )
+
+    assert evict_packed_expert_layer_file_cache(packed, 0)
+    assert len(calls) == 1
+    assert calls[0][1:] == (0, 0, os.POSIX_FADV_DONTNEED)
+
+
 def test_dry_run_and_resume_are_safe(tmp_path):
     source = tmp_path / "source"
     fp32 = tmp_path / "fp32"
@@ -312,6 +333,7 @@ def test_prepacked_backend_rehomes_mapped_weights_before_use(monkeypatch):
     )
     relocated = tuple(tensor.clone() for tensor in mapped)
     calls = []
+    cache_evictions = []
 
     monkeypatch.setattr(
         numa_tp_backend,
@@ -325,9 +347,14 @@ def test_prepacked_backend_rehomes_mapped_weights_before_use(monkeypatch):
 
     monkeypatch.setattr(
         torch.ops._C_ascend,
-        "cpu_moe_rehome_prepacked_weights_numa",
+        "cpu_moe_strict_rehome_prepacked_weights_numa",
         fake_rehome,
         raising=False,
+    )
+    monkeypatch.setattr(
+        numa_tp_backend,
+        "evict_packed_expert_layer_file_cache",
+        lambda *args: cache_evictions.append(args) or True,
     )
     monkeypatch.setattr(
         torch.ops._C_ascend,
@@ -338,6 +365,7 @@ def test_prepacked_backend_rehomes_mapped_weights_before_use(monkeypatch):
     backend = PackedNumaTpCpuMoEBackend.__new__(PackedNumaTpCpuMoEBackend)
     backend.topology = SimpleNamespace(
         cpu_ids=(0, 1, 48, 49),
+        node_ids=(0, 2),
         node_offsets=(0, 2, 4),
         node_count=2,
     )
@@ -352,7 +380,8 @@ def test_prepacked_backend_rehomes_mapped_weights_before_use(monkeypatch):
         source_model_path="/model",
     )
 
-    assert calls == [(*mapped, [0, 1, 48, 49], [0, 2, 4])]
+    assert calls == [(*mapped, [0, 1, 48, 49], [0, 2, 4], [0, 2])]
+    assert cache_evictions == [("/packed", 7), ("/packed", 7)]
     assert owner_w13 is relocated[0]
     assert owner_w2 is relocated[1]
     assert backend._tp_w13 is relocated[2]
