@@ -1578,7 +1578,7 @@ TorchScript弃用提示。已知代价是启动阶段对约五千七百万页做
 和三轮性能profile。若严格`mbind`明确报告某node容量不足，再评估INT8；不得回退到静默远端
 布局。
 
-### `THIS COMMIT` — `fix(moe): use a complete NUMA policy mask`
+### `666bc2fb` — `fix(moe): use a complete NUMA policy mask`
 
 用户重编后首次在NPU 4启动严格加载，模型源权重读取完成后、第一层第一个
 owner W13 region设置策略时失败：
@@ -1611,3 +1611,19 @@ Python compileall、git diff --check：通过
 ```
 
 14个warning均为环境既有TorchScript弃用提示。本轮没有加载完整模型或启动NPU测试。
+
+### `THIS COMMIT` — `docs(moe): summarize NUMA decode optimization results`
+
+整理`docs/cpu-moe-decode-numa-optimization-results.md`，把2026-08-18的Decode NUMA优化分成四类
+技术状态：Ascend覆盖worker affinity、保留96个persistent worker单CPU亲和性、
+file-backed权重first-touch重落页，以及经过`maxnode` Bug修复的严格`mbind`布局。
+
+文档引用`031248/100923/125414/133047/152117`五组原始profile，记录了每阶段
+Decode tokens/s、ITL、CPU MoE、backend、GEMM和推导带宽；同时保留了页审计
+仅53%--58%本地到四套权重三阶段100%本地的直接证据。严格同配置A/B中，
+Decode GEMM从104.96降到66.19 ms/token，带宽从69.05提高到109.51 GB/s。
+
+最终Run 3按端到端ITL、CPU MoE外层、backend、W13/W2 GEMM、reduction、D2H/H2D和
+MoE之外路径重新分解。文档明确85.40 ms是包含66.19 ms GEMM的整个backend，
+当前端到端非CPU MoE部分约111 ms/token；稳定约17 ms/token的weighted reduction已成为
+下一个独立瓶颈。本提交仅新增结果文档，不修改运行时代码。
