@@ -42,6 +42,11 @@ CPU MoE模式已经保留`vmoe_c*`线程affinity并跳过Ascend整进程`migrate
 `MPOL_BIND`随VMA持续存在，不只是一次迁移。未来重新缺页仍受相同node mask约束。迁移和
 全页检查只发生在模型启动阶段，不进入Prefill或Decode请求计时。
 
+`mbind`v6 ABI中的`maxnode`是nodemask的可读位数，不是当前region目标node
+加一。目标鲲鹏内核会拒绝不足以覆盖机器NUMA拓扑的掩码宽度；扩展统一传入
+1024-bit的已分配掩码，其中仍只设置单个目标node bit。这不会放宽物理页的
+允许node集合。
+
 Qwen3-VL当前四套FP32 packed权重合计218.25 GiB。七节点布局每node需要约
 `30.94--31.78 GiB`；机器每node约254 GiB，大量占用来自可回收FilePages，因此物理容量
 足够。若内核仍无法满足严格策略，错误会包含tensor、region、目标node、bytes和errno，
@@ -103,4 +108,3 @@ python benchmarks/cpu_moe_offload/run_cpu_profile.py \
 
 若启动因`mbind`或strict verification失败，先记录具体node和errno，不应关闭严格模式继续跑
 性能。若布局正确后Decode仍约69 GB/s，下一瓶颈才转向kernel、同步、规约或INT8带宽优化。
-

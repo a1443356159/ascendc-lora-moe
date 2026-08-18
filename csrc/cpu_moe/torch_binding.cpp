@@ -47,6 +47,8 @@ void CheckThreads(int64_t threads) {
 constexpr int64_t kUnsampledNumaPage = std::numeric_limits<int64_t>::min();
 constexpr std::size_t kNumaQueryBatchPages = 65536;
 constexpr int kMaxNumaNodeId = 1023;
+constexpr unsigned long kNumaPolicyMaskBits =
+    static_cast<unsigned long>(kMaxNumaNodeId) + 1;
 
 std::size_t SystemPageSize() {
   const long page_size = sysconf(_SC_PAGESIZE);
@@ -90,16 +92,20 @@ void ApplyNumaPolicy(void* address, std::size_t bytes, int node,
   TORCH_CHECK(node >= 0 && node <= kMaxNumaNodeId,
               name, " region ", region, " has invalid NUMA node ", node);
   const std::size_t bits_per_word = sizeof(unsigned long) * 8;
-  const unsigned long maxnode = static_cast<unsigned long>(node + 1);
   std::vector<unsigned long> nodemask(
-      (maxnode + bits_per_word - 1) / bits_per_word, 0);
+      (kNumaPolicyMaskBits + bits_per_word - 1) / bits_per_word, 0);
   nodemask[static_cast<std::size_t>(node) / bits_per_word] |=
       1UL << (static_cast<std::size_t>(node) % bits_per_word);
 #if defined(SYS_mbind)
+  // Some Linux/vendor kernels validate maxnode against the system-wide NUMA
+  // mask width rather than only the highest set bit. In particular, passing
+  // maxnode=1 for node 0 returns EINVAL on the target eight-node Kunpeng host.
+  // Use the complete node-ID range accepted by this ABI for every region.
   errno = 0;
   const long result = syscall(
       SYS_mbind, address, static_cast<unsigned long>(bytes),
-      MPOL_BIND | MPOL_F_STATIC_NODES, nodemask.data(), maxnode, flags);
+      MPOL_BIND | MPOL_F_STATIC_NODES, nodemask.data(), kNumaPolicyMaskBits,
+      flags);
   TORCH_CHECK(result == 0, "mbind failed for ", name, " region=", region,
               " node=", node, " bytes=", bytes, " flags=", flags,
               " errno=", errno, " (", std::strerror(errno), ")");

@@ -1539,7 +1539,7 @@ GEMM约`105 ms/token`、最低权重带宽约`69 GB/s`。CPU backend没有相对
 
 ## `fix/cpu-moe-strict-numa-placement`
 
-### `THIS COMMIT` — `fix(moe): enforce strict NUMA weight placement`
+### `f6aa9f3a` — `fix(moe): enforce strict NUMA weight placement`
 
 目标：把离线packed运行时权重的NUMA归属从可回退first-touch升级为持久、可验证的加载不变量；
 错误布局必须阻止engine启动，不能继续产生不可解释的带宽数据。
@@ -1577,3 +1577,37 @@ TorchScript弃用提示。已知代价是启动阶段对约五千七百万页做
 下一步：用户重编轻量扩展，先跑strict rehome CPU测试，再用NPU 4相同命令执行三阶段页审计
 和三轮性能profile。若严格`mbind`明确报告某node容量不足，再评估INT8；不得回退到静默远端
 布局。
+
+### `THIS COMMIT` — `fix(moe): use a complete NUMA policy mask`
+
+用户重编后首次在NPU 4启动严格加载，模型源权重读取完成后、第一层第一个
+owner W13 region设置策略时失败：
+
+```text
+mbind failed for owner_w13 region=0 node=0 bytes=12582912 flags=0
+errno=22 (Invalid argument)
+```
+
+这不是node容量不足，也没有进入大规模拷贝或全页验证。对同一个匿名页直接执行
+`mbind` syscall的最小实验表明，该八NUMA鲲鹏内核对`maxnode=1`返回`EINVAL`，
+而相同mode和nodemask在`maxnode=8/64/1024`时均成功。原实现错把`maxnode`理解为
+“目标node + 1”；它实际是内核可从nodemask读取的位数，部分内核要求覆盖完整
+机器拓扑。
+
+修复后所有region使用扩展ABI既有的1024-bit node-ID宽度，nodemask仍只置位单个
+目标node，因此不会放宽`MPOL_BIND`允许的物理node集合。本次修复不修改packed
+artifact或Python ABI，无需重新转换权重，但需再次重编轻量CPU扩展。应先只运行
+`strict_rehome`的CPU回归测试；其通过后才重跑完整NPU模型，避免再次浪费加载时间。
+
+用户明确授权后已重编轻量CPU扩展。单独`strict_rehome`CPU回归为
+`2 passed, 25 deselected`；它覆盖node 0的策略绑定、数值保持、storage替换和真实
+物理页归属。完整CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest：229 passed，14 warnings
+torch_binding.cpp -std=c++17 -fopenmp -Wall -Wextra -Werror
+  -Wno-unused-parameter -fsyntax-only：通过
+Python compileall、git diff --check：通过
+```
+
+14个warning均为环境既有TorchScript弃用提示。本轮没有加载完整模型或启动NPU测试。
