@@ -35,6 +35,7 @@
 | `fix/cpu-moe-preserve-numa-affinity` | `1cbe8181` | 修复Ascend自动绑核覆盖CPU MoE跨NUMA worker与权重placement | 已提交 |
 | `fix/cpu-moe-numa-local-packed-load` | `1cbe8181` | 离线packed权重启动时按执行拓扑重建物理NUMA placement | 已实现并实测 |
 | `feature/cpu-moe-numa-page-audit` | `a1524811` | 直接抽样验证owner-EP与NUMA-TP运行时物理页位置 | `THIS COMMIT` |
+| `perf/cpu-moe-decode-2d-tasks` | `ad640558` | Decode NUMA内expert/output-tile二维任务展开 | `THIS COMMIT` |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -1781,3 +1782,36 @@ expert/output-tile二维任务分解，而不是先替换微内核。
 隔离A/B。详细表格、原始结果路径和判读限制已追加到`docs/cpu-moe-compile-profile.md`。
 
 本提交仅修改文档；没有重新运行模型、NPU或CPU测试。`git diff --check`通过。
+
+## `perf/cpu-moe-decode-2d-tasks`
+
+### `THIS COMMIT` — `perf(moe): expand NUMA Decode GEMV tasks`
+
+目标：消除7路NUMA-TP Decode中按output range切分造成的node内并行上限。Qwen3本地
+intermediate宽度112只有7个16-column group；旧实现因此最多使用7个worker，常用配置只用
+4个，而persistent executor每node实际已有13--14个worker。
+
+主要变化：
+
+- W13改为`(routed slot, local-intermediate tile)`二维任务，真实shape产生56个等粒度任务；
+- 每个W13任务连续完成Gate、Up与对应SwiGLU tile，不增加activation依赖barrier；
+- W2改为`(routed slot, hidden tile)`二维任务，真实shape产生1024个任务；
+- worker按local rank静态步进领取任务，不使用atomic queue，不增加同步点；
+- active worker不再受单expert output group数限制，只受node worker数、显式Decode线程上限和
+  总任务数限制；默认线程上限仍为4，真实测试显式扫描4/8/12/14；
+- Python scheduler observation同步报告active workers和二维任务rounds；新增任务覆盖、尾tile、
+  参数错误以及extension worker-count回归；
+- 新增`docs/cpu-moe-decode-2d-task-scheduling.md`记录设计、独立原型数据、验证方式和限制。
+
+实现依据是独立单NUMA原型：TP7在24线程时W13/W2从`31.51/32.54 GB/s`提高到
+`61.22/71.37 GB/s`，合计kernel时间从约`0.692 ms`降至`0.343 ms`。该结果没有改变权重
+布局、物理放置、packing或1x16微内核，因此本分支不同时开发新kernel。
+
+CPU-only验证：关闭Torch device backend自动加载后，排除依赖新二进制的extension用例，CPU
+MoE回归`133 passed`；profile/prefill报告回归`9 passed`；Python `py_compile`和
+`git diff --check`通过。当前环境没有ruff。遵照共享环境约束，没有重编optional CPU extension、
+启动模型或运行NPU；C++数值与worker trace测试需用户重编后执行。
+
+已知风险：提高active team可能暴露已记录的EngineCore/NUMA5 affinity重叠；本分支暂不混入
+亲和性修复。下一步在同一NPU和CPUSET下对比每node 4/8/12/14线程，选择端到端ITL而非单个
+GEMV最高带宽作为默认值。

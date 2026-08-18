@@ -105,28 +105,19 @@ at::Tensor MakeTimings(const std::vector<int64_t>& values, bool enabled) {
   return result;
 }
 
-std::pair<int, int> StaticOutputRange(int width, int rank, int threads) {
+std::pair<int, int> OutputTileRange(int width, int tile) {
   TORCH_CHECK(width > 0 &&
                   width % qwen3_moe_gemm::kOutputBlock == 0,
               "NUMA-TP projection width must be positive and four-column "
               "aligned");
-  TORCH_CHECK(rank >= 0 && rank < threads,
-              "NUMA-TP static worker rank is outside its team");
   const int groups =
       (width + qwen3_moe_gemm::kGemvOutputBlock - 1) /
       qwen3_moe_gemm::kGemvOutputBlock;
-  TORCH_CHECK(threads <= groups,
-              "NUMA-TP static worker count exceeds GEMV output groups");
-  const int groups_per_thread = groups / threads;
-  const int remainder = groups % threads;
-  const int begin_group =
-      rank * groups_per_thread + std::min(rank, remainder);
-  const int group_count = groups_per_thread + (rank < remainder ? 1 : 0);
-  const int begin = begin_group * qwen3_moe_gemm::kGemvOutputBlock;
-  const int end = std::min(
-      width,
-      (begin_group + group_count) * qwen3_moe_gemm::kGemvOutputBlock);
-  TORCH_CHECK(begin < end, "NUMA-TP static worker received an empty range");
+  TORCH_CHECK(tile >= 0 && tile < groups,
+              "NUMA-TP output tile is outside its projection");
+  const int begin = tile * qwen3_moe_gemm::kGemvOutputBlock;
+  const int end =
+      std::min(width, begin + qwen3_moe_gemm::kGemvOutputBlock);
   return {begin, end};
 }
 
@@ -252,11 +243,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
   const int hidden_output_groups =
       (hidden + qwen3_moe_gemm::kGemvOutputBlock - 1) /
       qwen3_moe_gemm::kGemvOutputBlock;
+  const int w13_task_count = topk * local_output_groups;
+  const int w2_task_count = topk * hidden_output_groups;
+  const int maximum_task_count = std::max(w13_task_count, w2_task_count);
   for (int node = 0; node < nodes; ++node) {
     active_threads[node] =
         std::min({topology.NodeThreads(node),
                   static_cast<int>(decode_threads_per_numa),
-                  local_output_groups, hidden_output_groups});
+                  maximum_task_count});
     active_thread_offsets[node + 1] =
         active_thread_offsets[node] + active_threads[node];
   }
@@ -316,14 +310,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       trace_row[kTraceWorkerStartInvoluntaryContextSwitches] =
           involuntary_switches;
     }
-    const auto [intermediate_begin, intermediate_end] =
-        StaticOutputRange(local_intermediate, local_rank, node_threads);
-    const auto [hidden_begin, hidden_end] =
-        StaticOutputRange(hidden, local_rank, node_threads);
-
     int64_t local_w13_ns = 0;
     int64_t local_activation_ns = 0;
-    for (int slot = 0; slot < topk; ++slot) {
+    // Flatten (routed slot, output tile) into equal-sized tasks. In TP=7 the
+    // local intermediate has only seven 16-column tiles; including the eight
+    // routed slots exposes 56 independent tasks instead of capping the node
+    // team at seven workers. Static striding avoids an atomic queue in this
+    // bandwidth-bound Decode path.
+    for (int task = local_rank; task < w13_task_count;
+         task += node_threads) {
+      const int slot = task / local_output_groups;
+      const int output_tile = task % local_output_groups;
+      const auto [intermediate_begin, intermediate_end] =
+          OutputTileRange(local_intermediate, output_tile);
       const int expert = static_cast<int>(ids[slot]);
       const float* expert_w13 =
           w13_ptr + static_cast<std::size_t>(node) * w13_node_stride +
@@ -378,7 +377,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       trace_row[kTraceW2BeginThreadCpuNs] = ThreadCpuNowNs();
     }
     const int64_t w2_started = collect_metrics ? NowNs() : 0;
-    for (int slot = 0; slot < topk; ++slot) {
+    for (int task = local_rank; task < w2_task_count;
+         task += node_threads) {
+      const int slot = task / hidden_output_groups;
+      const int output_tile = task % hidden_output_groups;
+      const auto [hidden_begin, hidden_end] =
+          OutputTileRange(hidden, output_tile);
       const int expert = static_cast<int>(ids[slot]);
       qwen3_moe_gemm::GemvOutputRange(
           intermediate_ptr +

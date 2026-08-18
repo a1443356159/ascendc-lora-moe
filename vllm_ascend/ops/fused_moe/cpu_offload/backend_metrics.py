@@ -441,7 +441,7 @@ def describe_numa_tp_decode_schedule(
     local_intermediate_size: int,
     decode_threads_per_numa: int = 4,
 ) -> dict[str, list[int]]:
-    """Describe the static, low-thread all-node M=1 execution policy."""
+    """Describe node-local (routed slot, output tile) Decode scheduling."""
     if not threads_per_node or any(threads <= 0 for threads in threads_per_node):
         raise ValueError("threads_per_node must contain positive values")
     if hidden_size <= 0 or local_intermediate_size <= 0:
@@ -453,12 +453,16 @@ def describe_numa_tp_decode_schedule(
     routed_slots = sum(expert_counts)
     active_experts = sum(routes > 0 for routes in expert_counts)
     max_expert_m = max(expert_counts, default=0)
+    w13_tasks = routed_slots * math.ceil(
+        local_intermediate_size / _GEMV_OUTPUT_COLUMNS
+    )
+    w2_tasks = routed_slots * math.ceil(hidden_size / _GEMV_OUTPUT_COLUMNS)
+    maximum_tasks = max(w13_tasks, w2_tasks)
     active_threads = [
         min(
             int(node_threads),
             decode_threads_per_numa,
-            math.ceil(local_intermediate_size / _GEMV_OUTPUT_COLUMNS),
-            math.ceil(hidden_size / _GEMV_OUTPUT_COLUMNS),
+            maximum_tasks,
         )
         for node_threads in threads_per_node
     ]
@@ -468,29 +472,36 @@ def describe_numa_tp_decode_schedule(
         "node_max_expert_m": [max_expert_m for _ in threads_per_node],
         "scheduler_team_size": active_threads,
         "scheduler_active_threads": active_threads,
-        "scheduler_waves": [1 if routed_slots else 0 for _ in threads_per_node],
+        "scheduler_waves": [
+            math.ceil(maximum_tasks / threads) if threads else 0
+            for threads in active_threads
+        ],
     }
 
 
-def numa_tp_static_output_ranges(width: int, threads: int) -> list[tuple[int, int]]:
-    """Mirror the C++ GEMV-group-aware contiguous output partition."""
+def numa_tp_decode_task_assignments(
+    width: int, routed_slots: int, threads: int
+) -> list[list[tuple[int, int, int]]]:
+    """Mirror the C++ static-stride (slot, output tile) assignment."""
     if width <= 0 or width % 4:
         raise ValueError("NUMA-TP output width must be positive and divisible by 4")
+    if routed_slots <= 0:
+        raise ValueError("NUMA-TP routed slots must be positive")
     groups = math.ceil(width / _GEMV_OUTPUT_COLUMNS)
-    if threads <= 0 or threads > groups:
-        raise ValueError("NUMA-TP threads must fit non-empty GEMV output groups")
-    groups_per_thread, remainder = divmod(groups, threads)
-    ranges = []
+    tasks = routed_slots * groups
+    if threads <= 0 or threads > tasks:
+        raise ValueError("NUMA-TP threads must fit non-empty Decode tasks")
+    assignments: list[list[tuple[int, int, int]]] = []
     for rank in range(threads):
-        begin_group = rank * groups_per_thread + min(rank, remainder)
-        group_count = groups_per_thread + int(rank < remainder)
-        ranges.append(
-            (
-                begin_group * _GEMV_OUTPUT_COLUMNS,
-                min(width, (begin_group + group_count) * _GEMV_OUTPUT_COLUMNS),
+        worker_tasks = []
+        for task in range(rank, tasks, threads):
+            slot, tile = divmod(task, groups)
+            begin = tile * _GEMV_OUTPUT_COLUMNS
+            worker_tasks.append(
+                (slot, begin, min(width, begin + _GEMV_OUTPUT_COLUMNS))
             )
-        )
-    return ranges
+        assignments.append(worker_tasks)
+    return assignments
 
 
 def _projection_shard_count(width: int, node_threads: int) -> int:

@@ -8,7 +8,7 @@ import pytest
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     describe_numa_tp_decode_schedule,
     describe_owner_numa_schedule,
-    numa_tp_static_output_ranges,
+    numa_tp_decode_task_assignments,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
@@ -156,10 +156,10 @@ def test_numa_tp_decode_schedule_uses_every_node() -> None:
     assert observation["node_max_expert_m"] == [1, 1]
     assert observation["scheduler_team_size"] == [2, 2]
     assert observation["scheduler_active_threads"] == [2, 2]
-    assert observation["scheduler_waves"] == [1, 1]
+    assert observation["scheduler_waves"] == [12, 12]
 
 
-def test_numa_tp_decode_schedule_caps_workers_to_gemv_output_groups() -> None:
+def test_numa_tp_decode_schedule_expands_experts_beyond_output_groups() -> None:
     observation = describe_numa_tp_decode_schedule(
         [1],
         [24, 24],
@@ -168,28 +168,38 @@ def test_numa_tp_decode_schedule_caps_workers_to_gemv_output_groups() -> None:
         decode_threads_per_numa=4,
     )
 
-    assert observation["scheduler_team_size"] == [1, 1]
-    assert observation["scheduler_active_threads"] == [1, 1]
-    assert observation["scheduler_waves"] == [1, 1]
+    assert observation["scheduler_team_size"] == [4, 4]
+    assert observation["scheduler_active_threads"] == [4, 4]
+    assert observation["scheduler_waves"] == [2, 2]
 
 
-def test_numa_tp_static_ranges_preserve_wide_gemv_groups() -> None:
-    assert numa_tp_static_output_ranges(112, 4) == [
-        (0, 32),
-        (32, 64),
-        (64, 96),
-        (96, 112),
-    ]
-    assert numa_tp_static_output_ranges(2048, 4) == [
-        (0, 512),
-        (512, 1024),
-        (1024, 1536),
-        (1536, 2048),
+def test_numa_tp_decode_tasks_cover_every_slot_and_output_tile() -> None:
+    assignments = numa_tp_decode_task_assignments(112, 8, 14)
+
+    assert all(len(tasks) == 4 for tasks in assignments)
+    assert sorted(task for worker in assignments for task in worker) == [
+        (slot, begin, min(112, begin + 16))
+        for slot in range(8)
+        for begin in range(0, 112, 16)
     ]
 
 
-def test_numa_tp_static_ranges_keep_one_aligned_tail() -> None:
-    assert numa_tp_static_output_ranges(20, 2) == [(0, 16), (16, 20)]
+def test_numa_tp_decode_tasks_keep_one_aligned_tail() -> None:
+    assert numa_tp_decode_task_assignments(20, 1, 2) == [
+        [(0, 0, 16)],
+        [(0, 16, 20)],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("width", "routed_slots", "threads"),
+    [(0, 1, 1), (18, 1, 1), (16, 0, 1), (16, 1, 0), (16, 1, 2)],
+)
+def test_numa_tp_decode_tasks_reject_invalid_work_grids(
+    width: int, routed_slots: int, threads: int
+) -> None:
+    with pytest.raises(ValueError):
+        numa_tp_decode_task_assignments(width, routed_slots, threads)
 
 
 def test_cpp_node_metrics_reject_scheduler_drift() -> None:

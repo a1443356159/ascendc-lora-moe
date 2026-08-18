@@ -309,12 +309,15 @@ def test_numa_tp_decode_collects_fixed_worker_timeline() -> None:
     backend = PackedNumaTpCpuMoEBackend(
         threads=len(cpu_ids),
         cpu_set=cpu_set,
-        decode_threads_per_numa=1,
+        decode_threads_per_numa=2,
         detailed_metrics=metrics,
     )
     generator = torch.Generator().manual_seed(2026)
-    w13_weight = torch.randn(4, 256, 128, generator=generator)
-    w2_weight = torch.randn(4, 128, 128, generator=generator)
+    # One 16-column W13 tile per routed slot. The old output-only partition
+    # could activate only one worker/node; the two-dimensional schedule must
+    # use both available workers for the two routed slots.
+    w13_weight = torch.randn(4, 16, 128, generator=generator)
+    w2_weight = torch.randn(4, 128, 8, generator=generator)
     packed_w13, packed_w2 = backend.prepare_weights(w13_weight, w2_weight)
 
     backend.forward(
@@ -328,7 +331,7 @@ def test_numa_tp_decode_collects_fixed_worker_timeline() -> None:
     traces = metrics.snapshot()["worker_traces"]
     assert len(traces) == 1
     rows = traces[0]["rows"]
-    assert len(rows) == 2
+    assert len(rows) == 4
     assert all(len(row) == 26 for row in rows)
     assert {row[2] for row in rows}.issubset(set(cpu_ids))
     assert all(
