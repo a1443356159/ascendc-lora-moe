@@ -48,6 +48,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--numa-threads", type=int, nargs="+", default=(24, 96, 168)
     )
+    parser.add_argument(
+        "--numa-backend",
+        choices=("packed_numa", "packed_numa_tp"),
+        default="packed_numa",
+        help=(
+            "NUMA backend used for every curve point. Select packed_numa_tp "
+            "to measure the current Decode backend and prepacked sidecar path."
+        ),
+    )
     parser.add_argument("--output-tokens", type=int, default=1)
     parser.add_argument("--warmup-runs", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
@@ -76,7 +85,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--worker-backend",
-        choices=("packed_neon", "packed_numa"),
+        choices=("packed_neon", "packed_numa", "packed_numa_tp"),
         help=argparse.SUPPRESS,
     )
     parser.add_argument("--worker-threads", type=int, help=argparse.SUPPRESS)
@@ -121,7 +130,7 @@ def build_matrix(args: argparse.Namespace) -> list[dict[str, Any]]:
     inputs = sorted(args.input_tokens)
     matrix = [
         {
-            "backend": "packed_numa",
+            "backend": args.numa_backend,
             "threads": threads,
             "input_tokens": inputs,
         }
@@ -163,8 +172,8 @@ def make_output_dir(args: argparse.Namespace) -> Path:
     return output_dir
 
 
-def run_worker(args: argparse.Namespace) -> int:
-    profile_args = argparse.Namespace(
+def build_worker_profile_args(args: argparse.Namespace) -> argparse.Namespace:
+    return argparse.Namespace(
         model=args.model,
         input_tokens=max(args.input_tokens),
         output_tokens=args.output_tokens,
@@ -178,12 +187,24 @@ def run_worker(args: argparse.Namespace) -> int:
         cpu_threads=args.worker_threads,
         cpu_decode_threads_per_numa=4,
         cpu_decode_spin_us=5000,
-        cpu_cpuset=(args.cpu_cpuset if args.worker_backend == "packed_numa" else None),
+        cpu_cpuset=(
+            args.cpu_cpuset
+            if args.worker_backend in ("packed_numa", "packed_numa_tp")
+            else None
+        ),
         cpu_worker_trace=False,
+        cpu_scheduler_trace=False,
+        scheduler_trace_root=None,
+        scheduler_trace_cpus=None,
+        scheduler_trace_buffer_kb=8192,
         output_root=args.output_root,
         output_dir=None,
         print_plan=False,
     )
+
+
+def run_worker(args: argparse.Namespace) -> int:
+    profile_args = build_worker_profile_args(args)
     validate_profile_args(profile_args)
     configure_environment(profile_args)
     output_dir = args.worker_output_dir

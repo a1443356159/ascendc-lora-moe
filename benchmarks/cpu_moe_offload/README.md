@@ -613,6 +613,34 @@ python benchmarks/cpu_moe_offload/run_prefill_curve.py \
   --repeats 3
 ```
 
+To reuse one engine while measuring the current `packed_numa_tp` backend with
+an offline packed sidecar, select that backend explicitly and skip the legacy
+reference engine:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=3
+export OMP_NUM_THREADS=1
+unset VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH
+export VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH=\
+/workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-packed-n7
+
+python benchmarks/cpu_moe_offload/run_prefill_curve.py \
+  --model /workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct \
+  --cpu-cpuset 0-23,48-191 \
+  --numa-backend packed_numa_tp \
+  --input-tokens 128 2048 4096 \
+  --numa-threads 96 \
+  --output-tokens 1 \
+  --warmup-runs 1 \
+  --repeats 3 \
+  --max-model-len 8192 \
+  --max-num-batched-tokens 4096 \
+  --skip-packed-neon-reference
+```
+
+This creates one engine process and reuses its loaded model for every input
+size. Each input size still receives its own warmup and measured repetitions.
+
 The default matrix loads three `packed_numa` engines and one `packed_neon/20`
 reference engine. The reference engine only measures the 128 and 4096
 endpoints. Add `--skip-packed-neon-reference` when only the NUMA scaling curve

@@ -134,6 +134,31 @@ If a final pool has fewer CPUs than the selected role split requires, binding
 fails for this rank and the worker logs a warning from the caller. The minimum
 is 5 CPUs per NPU for devices with IRQ binding, and 3 CPUs per NPU for Ascend 950.
 
+### CPU MoE Offload Coexistence
+
+The experimental CPU MoE offload backend owns persistent workers named
+`vmoe_c<cpu>`. Each worker is pinned to one CPU selected from the configured
+cross-NUMA CPU set. When CPU MoE offload is enabled, Ascend CPU binding uses a
+selective process-thread policy:
+
+- `vmoe_c<cpu>` threads retain their dedicated single-CPU affinity;
+- the EngineCore and other vLLM/NPU runtime threads are placed in the normal
+  Ascend main CPU pool;
+- ACL and release threads retain their dedicated role CPUs;
+- NPU IRQ binding remains enabled;
+- whole-process `migratepages` is skipped so NUMA-sharded CPU expert weights
+  are not moved back to the NPU-local NUMA node.
+
+After selective binding, every observed CPU MoE worker is checked against the
+CPU encoded in its thread name. A mismatch fails engine initialization instead
+of silently running an oversubscribed or remote-memory configuration. If the
+persistent executor has not created its threads yet, those threads bind
+themselves when they are created later.
+
+This behavior is automatic when `VLLM_ASCEND_CPU_MOE_OFFLOAD=1`. The default
+non-offload path keeps the original whole-process binding and memory migration
+behavior.
+
 ## Conditional Host Tuning
 
 After CPU affinity is applied, CPU binding can also apply two host-side tuning
@@ -246,7 +271,12 @@ NPU0: main=[...] acl=[...] release=[...]
   skipped. CPU affinity still applies, but performance may degrade because
   existing pages are not moved to the target NUMA node and may be read through
   higher-latency remote NUMA access.
-- If an exception escapes the binding flow, `NPUWorker` logs a warning and skips CPU binding for that rank.
+- Whole-process memory migration is intentionally disabled for CPU MoE offload
+  because expert weights are explicitly distributed across NUMA nodes.
+- If an exception escapes the normal binding flow, `NPUWorker` logs a warning
+  and skips CPU binding for that rank. CPU MoE selective-binding failures are
+  fatal because silently losing worker affinity invalidates both correctness of
+  the placement contract and performance measurements.
 
 ## References
 

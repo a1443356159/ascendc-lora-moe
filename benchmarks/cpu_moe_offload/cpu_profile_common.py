@@ -66,6 +66,7 @@ def render_profile_markdown(summary: dict[str, Any]) -> str:
     runtime = summary["runtime"]
     expert_tensors = runtime.get("expert_tensors") or {}
     process_status = runtime.get("process_status") or {}
+    worker_affinity = runtime.get("cpu_moe_worker_affinity") or {}
     lines = [
         "# CPU MoE HPC Profile",
         "",
@@ -81,11 +82,16 @@ def render_profile_markdown(summary: dict[str, Any]) -> str:
         f"| Decode tokens/s | {_format_optional(request.get('decode_tokens_per_second'))} |",
         f"| PyTorch threads | {runtime.get('torch_num_threads')} |",
         f"| PyTorch interop threads | {runtime.get('torch_num_interop_threads')} |",
-        f"| Worker CPU affinity size | {len(runtime.get('cpu_affinity') or [])} |",
-        f"| Worker CPUs allowed | `{process_status.get('Cpus_allowed_list')}` |",
-        f"| Worker NUMA nodes allowed | `{process_status.get('Mems_allowed_list')}` |",
-        f"| Worker threads | {process_status.get('Threads')} |",
-        f"| Worker RSS / HWM | `{process_status.get('VmRSS')}` / `{process_status.get('VmHWM')}` |",
+        f"| EngineCore CPU affinity size | {len(runtime.get('cpu_affinity') or [])} |",
+        f"| EngineCore CPUs allowed | `{process_status.get('Cpus_allowed_list')}` |",
+        f"| Process NUMA nodes allowed | `{process_status.get('Mems_allowed_list')}` |",
+        f"| Process threads | {process_status.get('Threads')} |",
+        f"| Process RSS / HWM | `{process_status.get('VmRSS')}` / `{process_status.get('VmHWM')}` |",
+        f"| CPU MoE workers observed | {worker_affinity.get('worker_count')} |",
+        "| CPU MoE worker CPUs allowed | "
+        f"`{worker_affinity.get('allowed_cpu_union')}` |",
+        "| CPU MoE affinity mismatches | "
+        f"{worker_affinity.get('mismatch_count')} |",
         f"| MoE layers | {runtime.get('layer_count')} |",
         f"| Backend | {expert_tensors.get('backend')} |",
         f"| Backend threads | {expert_tensors.get('backend_threads')} |",

@@ -583,6 +583,42 @@ class TestCpuBindingSupplemental(unittest.TestCase):
             },
         )
 
+    def test_get_thread_names_parses_ps_output(self):
+        thread_message = (
+            "PID SPID TTY TIME CMD\n"
+            "1000 1000 ? 00:00:01 EngineCore\n"
+            "1000 2000 ? 00:00:01 vmoe_c48\n"
+            "2000 2000 ? 00:00:01 unrelated"
+        )
+
+        self.assertEqual(
+            CpuAlloc.get_thread_names(thread_message),
+            {
+                "1000": {"1000": "EngineCore", "2000": "vmoe_c48"},
+                "2000": {"2000": "unrelated"},
+            },
+        )
+
+    @patch("vllm_ascend.cpu_binding.os.sched_getaffinity")
+    def test_snapshot_cpu_moe_worker_affinity_reports_actual_masks(self, mock_getaffinity):
+        mock_getaffinity.side_effect = lambda thread_id: {
+            4000: {0},
+            4001: set(range(26, 46)),
+        }[thread_id]
+
+        snapshot = CpuAlloc.snapshot_cpu_moe_worker_affinity(
+            {
+                "1000": "EngineCore",
+                "4000": "vmoe_c0",
+                "4001": "vmoe_c48",
+            }
+        )
+
+        self.assertEqual(snapshot["worker_count"], 2)
+        self.assertEqual(snapshot["allowed_cpu_union"], [0, *range(26, 46)])
+        self.assertEqual(snapshot["mismatch_count"], 1)
+        self.assertEqual(snapshot["mismatches"][0]["expected_cpu"], 48)
+
     @patch("vllm_ascend.cpu_binding.execute_command")
     def test_bind_skips_empty_cpu_list(self, mock_execute_command):
         CpuAlloc.bind("123", [], False)
@@ -601,6 +637,20 @@ class TestCpuBindingSupplemental(unittest.TestCase):
             CpuAlloc.bind("123", [1, 2], False)
 
         mock_execute_command.assert_called_once_with(["taskset", "-cp", "1,2", "123"])
+
+    @patch("vllm_ascend.cpu_binding.os.sched_setaffinity")
+    def test_bind_thread_uses_direct_affinity_syscall(self, mock_setaffinity):
+        CpuAlloc.bind_thread("123", [1, 2])
+
+        mock_setaffinity.assert_called_once_with(123, {1, 2})
+
+    @patch(
+        "vllm_ascend.cpu_binding.os.sched_setaffinity",
+        side_effect=OSError("denied"),
+    )
+    def test_bind_thread_reports_affinity_failure(self, _mock_setaffinity):
+        with self.assertRaisesRegex(RuntimeError, "thread 123"):
+            CpuAlloc.bind_thread("123", [1, 2])
 
     def test_extend_numa_returns_original_list_when_multiple_nodes_present(self):
         cpu_alloc = make_cpu_alloc()
@@ -810,6 +860,85 @@ class TestCpuBindingSupplemental(unittest.TestCase):
         )
         mock_bind_memory.assert_called_once_with("1000", 0)
 
+    @patch("vllm_ascend.cpu_binding.os.sched_getaffinity")
+    @patch("vllm_ascend.cpu_binding.psutil.Process")
+    @patch(
+        "vllm_ascend.cpu_binding.execute_command",
+        return_value=(
+            "1000 1000 ? 00:00:01 EngineCore\n"
+            "1000 1100 ? 00:00:01 runtime_thread\n"
+            "1000 2000 ? 00:00:01 acl_thread\n"
+            "1000 3000 ? 00:00:01 release_thread\n"
+            "1000 4000 ? 00:00:01 vmoe_c0\n"
+            "1000 4001 ? 00:00:01 vmoe_c48",
+            0,
+        ),
+    )
+    def test_bind_threads_preserves_cpu_moe_workers(
+        self, _mock_execute_command, mock_process, mock_getaffinity
+    ):
+        cpu_alloc = make_cpu_alloc()
+        cpu_alloc.device_info.running_npu_list = [0]
+        cpu_alloc.assign_main = {0: [1, 2]}
+        cpu_alloc.assign_acl = {0: [3]}
+        cpu_alloc.assign_rel = {0: [4]}
+        mock_process.return_value.pid = 1000
+        mock_getaffinity.side_effect = lambda thread_id: {
+            4000: {0},
+            4001: {48},
+        }[thread_id]
+
+        with (
+            patch.object(cpu_alloc, "bind") as mock_bind,
+            patch.object(cpu_alloc, "bind_thread") as mock_bind_thread,
+            patch.object(cpu_alloc, "bind_memory") as mock_bind_memory,
+        ):
+            cpu_alloc.bind_threads(preserve_cpu_moe_workers=True)
+
+        self.assertEqual(
+            mock_bind_thread.call_args_list,
+            [
+                call("1000", [1, 2]),
+                call("1100", [1, 2]),
+                call("2000", [1, 2]),
+                call("3000", [1, 2]),
+            ],
+        )
+        self.assertEqual(
+            mock_bind.call_args_list,
+            [
+                call("2000", [3], False),
+                call("3000", [4], False),
+            ],
+        )
+        mock_bind_memory.assert_not_called()
+
+    @patch("vllm_ascend.cpu_binding.os.sched_getaffinity", return_value=set(range(26, 46)))
+    @patch("vllm_ascend.cpu_binding.psutil.Process")
+    @patch(
+        "vllm_ascend.cpu_binding.execute_command",
+        return_value=(
+            "1000 1000 ? 00:00:01 EngineCore\n"
+            "1000 4000 ? 00:00:01 vmoe_c0",
+            0,
+        ),
+    )
+    def test_bind_threads_rejects_overwritten_cpu_moe_affinity(
+        self, _mock_execute_command, mock_process, _mock_getaffinity
+    ):
+        cpu_alloc = make_cpu_alloc()
+        cpu_alloc.device_info.running_npu_list = [0]
+        cpu_alloc.assign_main = {0: [1, 2]}
+        cpu_alloc.assign_acl = {0: [3]}
+        cpu_alloc.assign_rel = {0: [4]}
+        mock_process.return_value.pid = 1000
+
+        with (
+            patch.object(cpu_alloc, "bind_thread"),
+            self.assertRaisesRegex(RuntimeError, "outside their dedicated CPUs"),
+        ):
+            cpu_alloc.bind_threads(preserve_cpu_moe_workers=True)
+
     @patch("vllm_ascend.cpu_binding.get_ascend_device_type", return_value=AscendDeviceType.A2)
     @patch("vllm_ascend.cpu_binding.os.access", return_value=False)
     @patch("vllm_ascend.cpu_binding.execute_command")
@@ -994,7 +1123,11 @@ class TestCpuBindingSupplemental(unittest.TestCase):
             patch.object(cpu_alloc, "build_cpu_pools", side_effect=lambda: calls.append("build_cpu_pools")),
             patch.object(cpu_alloc, "allocate", side_effect=lambda: calls.append("allocate")),
             patch.object(cpu_alloc, "print_plan", side_effect=lambda: calls.append("print_plan")),
-            patch.object(cpu_alloc, "bind_threads", side_effect=lambda: calls.append("bind_threads")),
+            patch.object(
+                cpu_alloc,
+                "bind_threads",
+                side_effect=lambda **_kwargs: calls.append("bind_threads"),
+            ),
             patch.object(cpu_alloc, "bind_npu_irq", side_effect=lambda: calls.append("bind_npu_irq")),
         ):
             cpu_alloc.run_all()
@@ -1027,7 +1160,20 @@ class TestBindingSwitch(unittest.TestCase):
         bind_cpus(1)
 
         mock_cpu_alloc.assert_called_once_with(1)
-        mock_cpu_alloc.return_value.run_all.assert_called_once_with()
+        mock_cpu_alloc.return_value.run_all.assert_called_once_with(
+            preserve_cpu_moe_workers=False
+        )
+
+    @patch("vllm_ascend.cpu_binding.CpuAlloc")
+    @patch("vllm_ascend.cpu_binding.is_arm_cpu", return_value=True)
+    def test_bind_cpus_preserves_cpu_moe_workers(
+        self, _mock_is_arm_cpu, mock_cpu_alloc
+    ):
+        bind_cpus(1, preserve_cpu_moe_workers=True)
+
+        mock_cpu_alloc.return_value.run_all.assert_called_once_with(
+            preserve_cpu_moe_workers=True
+        )
 
 
 if __name__ == "__main__":

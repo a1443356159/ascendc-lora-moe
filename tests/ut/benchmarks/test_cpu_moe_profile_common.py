@@ -104,6 +104,11 @@ def test_profile_summary_accounts_for_request_and_backend_operations():
         "torch_num_threads": 1,
         "torch_num_interop_threads": 1,
         "cpu_affinity": [0, 1],
+        "cpu_moe_worker_affinity": {
+            "worker_count": 2,
+            "allowed_cpu_union": [0, 48],
+            "mismatch_count": 0,
+        },
         "layer_count": 2,
         "expert_tensors": {
             "backend": "TorchReferenceCpuMoEBackend",
@@ -127,7 +132,11 @@ def test_profile_summary_accounts_for_request_and_backend_operations():
     assert decode["calls_per_layer"] == 15
     assert decode["outer_phases"]["cpu"]["percent_of_moe"] == pytest.approx(90.0)
     assert decode["backend_ms_per_step"] == pytest.approx(12.0)
-    assert "backend breakdown" in COMMON.render_profile_markdown(summary)
+    markdown = COMMON.render_profile_markdown(summary)
+    assert "backend breakdown" in markdown
+    assert "EngineCore CPU affinity size | 2" in markdown
+    assert "CPU MoE worker CPUs allowed | `[0, 48]`" in markdown
+    assert "CPU MoE affinity mismatches | 0" in markdown
 
 
 def test_profile_summary_rejects_mismatched_layers():

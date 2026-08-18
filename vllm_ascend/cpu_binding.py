@@ -20,6 +20,7 @@ ASCEND_RT_VISIBLE_DEVICES = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
 
 TOPO_AFFINITY_MODE = "topo_affinity"
 GLOBAL_SLICE_MODE = "global_slice"
+CPU_MOE_WORKER_COMM_PREFIX = "vmoe_c"
 
 DEVICE_BINDING_MODE: dict["AscendDeviceType", str] = {
     AscendDeviceType.A2: TOPO_AFFINITY_MODE,
@@ -227,21 +228,80 @@ class CpuAlloc:
     @staticmethod
     def get_threads_map(thread_message: str) -> dict[str, dict[str, list[str]]]:
         threads_map: dict[str, dict[str, list[str]]] = {}
+        for main_pid, threads in CpuAlloc.get_thread_names(thread_message).items():
+            for sub_pid, thread_name in threads.items():
+                if thread_name == "acl_thread":
+                    key = "acl_thread"
+                elif thread_name == "release_thread":
+                    key = "release_thread"
+                else:
+                    continue
+                if main_pid not in threads_map:
+                    threads_map[main_pid] = {"acl_thread": [], "release_thread": []}
+                threads_map[main_pid][key].append(sub_pid)
+        return threads_map
+
+    @staticmethod
+    def get_thread_names(thread_message: str) -> dict[str, dict[str, str]]:
+        """Return ``{process_id: {thread_id: comm}}`` from ``ps -Te``."""
+        thread_names: dict[str, dict[str, str]] = {}
         for line in thread_message.splitlines():
             parts = line.split()
-            if len(parts) < 2:
+            if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
                 continue
-            main_pid, sub_pid = parts[0], parts[1]
-            if "acl_thread" in line:
-                key = "acl_thread"
-            elif "release_thread" in line:
-                key = "release_thread"
-            else:
+            main_pid, sub_pid, thread_name = parts[0], parts[1], parts[-1]
+            thread_names.setdefault(main_pid, {})[sub_pid] = thread_name
+        return thread_names
+
+    @staticmethod
+    def snapshot_cpu_moe_worker_affinity(threads: dict[str, str]) -> dict[str, object]:
+        """Read and validate the live affinity of persistent CPU MoE workers."""
+        workers = []
+        allowed_cpu_union: set[int] = set()
+        mismatches = []
+        for thread_id, thread_name in sorted(threads.items(), key=lambda item: int(item[0])):
+            if not thread_name.startswith(CPU_MOE_WORKER_COMM_PREFIX):
                 continue
-            if main_pid not in threads_map:
-                threads_map[main_pid] = {"acl_thread": [], "release_thread": []}
-            threads_map[main_pid][key].append(sub_pid)
-        return threads_map
+            cpu_suffix = thread_name.removeprefix(CPU_MOE_WORKER_COMM_PREFIX)
+            if not cpu_suffix.isdigit():
+                mismatches.append(
+                    {
+                        "thread_id": int(thread_id),
+                        "thread_name": thread_name,
+                        "reason": "worker name does not encode a CPU ID",
+                    }
+                )
+                continue
+            expected_cpu = int(cpu_suffix)
+            try:
+                allowed_cpus = sorted(os.sched_getaffinity(int(thread_id)))
+            except OSError as error:
+                mismatches.append(
+                    {
+                        "thread_id": int(thread_id),
+                        "thread_name": thread_name,
+                        "expected_cpu": expected_cpu,
+                        "reason": str(error),
+                    }
+                )
+                continue
+            allowed_cpu_union.update(allowed_cpus)
+            worker = {
+                "thread_id": int(thread_id),
+                "thread_name": thread_name,
+                "expected_cpu": expected_cpu,
+                "allowed_cpus": allowed_cpus,
+            }
+            workers.append(worker)
+            if allowed_cpus != [expected_cpu]:
+                mismatches.append(worker)
+        return {
+            "worker_count": len(workers),
+            "allowed_cpu_union": sorted(allowed_cpu_union),
+            "mismatch_count": len(mismatches),
+            "mismatches": mismatches,
+            "workers": workers,
+        }
 
     @staticmethod
     def bind(pid: str, cpus: list[int], bind_sub_thread: bool) -> None:
@@ -253,6 +313,19 @@ class CpuAlloc:
                 bind_result, return_code = execute_command(["taskset", "-cp", cpu_list, pid])
             if return_code != 0:
                 raise RuntimeError(f"Failed to bind {pid} to CPU {cpu_list}.")
+
+    @staticmethod
+    def bind_thread(thread_id: str, cpus: list[int]) -> None:
+        """Bind one existing thread without spawning one ``taskset`` per TID."""
+        if not cpus:
+            return
+        try:
+            os.sched_setaffinity(int(thread_id), set(cpus))
+        except OSError as error:
+            cpu_list = ",".join(map(str, cpus))
+            raise RuntimeError(
+                f"Failed to bind thread {thread_id} to CPU {cpu_list}."
+            ) from error
 
     def average_distribute(self, groups: dict[str, list[int]]) -> dict[int, list[int]]:
         result: dict[int, list[int]] = {}
@@ -492,18 +565,45 @@ class CpuAlloc:
             ]
         )
 
-    def bind_threads(self) -> None:
+    def bind_threads(self, preserve_cpu_moe_workers: bool = False) -> None:
         thread_message, _ = execute_command(["ps", "-Te"])
         threads_map = self.get_threads_map(thread_message)
         main_pid = str(psutil.Process().pid)
         current_npu = self.device_info.running_npu_list[self.rank_id]
-        self.bind(main_pid, self.assign_main[current_npu], True)
+        process_threads = self.get_thread_names(thread_message).get(main_pid, {})
+        if preserve_cpu_moe_workers:
+            if not process_threads:
+                raise RuntimeError(
+                    "Cannot enumerate process threads while preserving CPU MoE "
+                    "worker affinity"
+                )
+            for thread_id, thread_name in process_threads.items():
+                if thread_name.startswith(CPU_MOE_WORKER_COMM_PREFIX):
+                    continue
+                self.bind_thread(thread_id, self.assign_main[current_npu])
+            if main_pid not in process_threads:
+                self.bind_thread(main_pid, self.assign_main[current_npu])
+        else:
+            self.bind(main_pid, self.assign_main[current_npu], True)
         for acl_thread in threads_map.get(main_pid, {}).get("acl_thread", []):
             self.bind(acl_thread, self.assign_acl[current_npu], False)
         for release_thread in threads_map.get(main_pid, {}).get("release_thread", []):
             self.bind(release_thread, self.assign_rel[current_npu], False)
-        # Migrate memory once for the whole process, after all threads are pinned.
-        self.bind_memory(main_pid, current_npu)
+        if preserve_cpu_moe_workers:
+            affinity = self.snapshot_cpu_moe_worker_affinity(process_threads)
+            if affinity["mismatch_count"]:
+                raise RuntimeError(
+                    "Ascend CPU binding found CPU MoE workers outside their "
+                    f"dedicated CPUs: {affinity['mismatches']}"
+                )
+            logger.info(
+                "CPU MoE offload detected: preserved %s persistent worker "
+                "affinities and skipped whole-process memory migration.",
+                affinity["worker_count"],
+            )
+        else:
+            # Migrate memory once for the whole process, after all threads are pinned.
+            self.bind_memory(main_pid, current_npu)
 
     def bind_npu_irq(self) -> None:
         if not self._reserve_irq_cpus():
@@ -595,17 +695,33 @@ class CpuAlloc:
         with open(f"/proc/irq/{cq_irq}/smp_affinity", "w") as f:
             f.write(self.cpu_to_mask(cq_cpu))
 
-    def run_all(self) -> None:
+    def run_all(self, preserve_cpu_moe_workers: bool = False) -> None:
         self.build_cpu_pools()
         self.allocate()
         self.print_plan()
-        self.bind_threads()
+        self.bind_threads(preserve_cpu_moe_workers=preserve_cpu_moe_workers)
         self.bind_npu_irq()
 
 
-def bind_cpus(rank_id: int) -> None:
+def bind_cpus(rank_id: int, preserve_cpu_moe_workers: bool = False) -> None:
     if not is_arm_cpu():
         logger.info("CPU binding skipped: non-ARM CPU detected.")
         return
     binder = CpuAlloc(rank_id)
-    binder.run_all()
+    binder.run_all(preserve_cpu_moe_workers=preserve_cpu_moe_workers)
+
+
+def snapshot_process_cpu_moe_worker_affinity() -> dict[str, object]:
+    """Snapshot actual CPU masks rather than configured worker labels."""
+    process_id = str(os.getpid())
+    thread_message, return_code = execute_command(["ps", "-Te"])
+    if return_code != 0:
+        return {
+            "worker_count": 0,
+            "allowed_cpu_union": [],
+            "mismatch_count": 1,
+            "mismatches": [{"reason": "ps -Te failed"}],
+            "workers": [],
+        }
+    threads = CpuAlloc.get_thread_names(thread_message).get(process_id, {})
+    return CpuAlloc.snapshot_cpu_moe_worker_affinity(threads)

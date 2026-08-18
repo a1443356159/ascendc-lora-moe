@@ -780,9 +780,18 @@ class NPUWorker(WorkerBase):
         # Bind after warmup so hot allocations are already materialized on the
         # worker process before migratepages/taskset run.
         if get_ascend_config().enable_cpu_binding:
+            preserve_cpu_moe_workers = envs_ascend.VLLM_ASCEND_CPU_MOE_OFFLOAD
             try:
-                bind_cpus(self.local_rank)
+                bind_cpus(
+                    self.local_rank,
+                    preserve_cpu_moe_workers=preserve_cpu_moe_workers,
+                )
             except Exception as e:
+                if preserve_cpu_moe_workers:
+                    raise RuntimeError(
+                        "Ascend CPU binding could not preserve CPU MoE worker "
+                        "affinity"
+                    ) from e
                 logger.warning("Bind cpus failed in rank%s: %s Skip binding cpu.", self.local_rank, e)
         # Reset the seed to ensure that the random state is not affected by
         # the model initialization and profiling.

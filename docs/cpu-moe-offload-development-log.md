@@ -1,6 +1,6 @@
 # Qwen3-VL CPU MoE Offload 开发日志
 
-> 最后更新：2026-08-16
+> 最后更新：2026-08-18
 > 当前源码：`/workspace/lyt/vllm-ascend-kt`
 > 用途：按分支和提交记录实现内容、验证结果、遗留问题与下一步。该文档记录项目历史，不替代提交信息和测试日志。
 
@@ -32,6 +32,7 @@
 | `feature/cpu-moe-numa-parallel` | `46af7196` | 跨 NUMA expert 分片与 NUMA 内 cooperative kernel | 已集成到 persistent 分支里程碑 |
 | `feature/cpu-moe-persistent-numa-pool` | `c83e3d45` | 持久 NUMA executor、Prefill scaling/replay 与动态队列 | 已提交 |
 | `feature/cpu-moe-kt-task-scheduler` | `c83e3d45` | KT 风格 Prefill 分阶段投影任务调度 | `THIS COMMIT` |
+| `fix/cpu-moe-preserve-numa-affinity` | `0eba9f77` | 修复Ascend自动绑核覆盖CPU MoE跨NUMA worker与权重placement | `WORKTREE` |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -1176,6 +1177,17 @@ Python compileall：通过
 git diff --check：通过
 ```
 
+提交前再次使用当前环境复核以下相关测试：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/device_allocator/test_cpu_binding.py \
+  tests/ut/benchmarks/test_cpu_moe_profile_common.py \
+  tests/ut/benchmarks/test_cpu_moe_prefill_curve_driver.py \
+  tests/ut/ops/fused_moe/cpu_offload
+结果：218 passed，14 warnings
+```
+
 14个warning均为环境既有`torch.jit.script_method`弃用提示。遵照仓库约束，本轮没有重编
 optional extension、没有写入218.25 GiB正式artifact、没有启动NPU。第一版仍让vLLM正常
 读取原始checkpoint后再替换expert参数；它消除post-load packing，但不跳过原BF16 expert
@@ -1321,3 +1333,67 @@ replacement/idle归因，但“具体是谁抢占”仍不可用。raw trace中�
 `wall - CLOCK_THREAD_CPUTIME_ID`和`ru_nivcsw`足以判断是否发生调度抢占；下一步转到独立
 CPU微基准验证低优先级`SCHED_RR`或真正独占cpuset能否保护固定Decode worker，随后在新分支
 做默认关闭的生产A/B开关。
+
+## `fix/cpu-moe-preserve-numa-affinity`
+
+### `WORKTREE` — `fix(moe): preserve NUMA workers during Ascend CPU binding`
+
+目标：修复完整vLLM启动末期的Ascend CPU binding通过`taskset -acp`覆盖全部persistent
+CPU MoE worker亲和性，并通过整进程`migratepages`潜在破坏NUMA expert权重placement的问题。
+本分支从`0eba9f77`建立，不包含后续`SCHED_RR`实验。
+
+根因证据：
+
+- `20260818T080428Z-p0-in128-out16-r1`的profile summary实际记录
+  `Worker CPU affinity size=20`、`Worker CPUs allowed=26-45`，而测试配置要求CPU MoE使用
+  `0-23,48-191`；
+- 运行时只读检查确认96个`vmoe_c*`线程的`Cpus_allowed_list`全部变成`26-45`；
+- Ascend在warmup之后调用`bind_cpus()`，原实现对EngineCore PID执行`taskset -acp`，其中
+  `-a`会覆盖进程内所有已存在线程；
+- 旧worker timeline中的CPU/NUMA是配置拓扑标签，不是实时`sched_getcpu()`结果；Linux
+  scheduler trace在目标CPU上0/28 worker可解析，与worker实际不在那些CPU上吻合。
+
+本结论修正上一节“`vmoe_c*`名称被运行时覆盖”的推断：最新运行中`/proc`仍能看到这些
+名称；它们没有出现在旧raw trace的真正原因，是trace只采集了计划CPU，而worker已被迁移到
+`26-45`。因此此前具体抢占者归因失败首先是CPU采集范围错误，不是线程名生命周期问题。
+
+该问题可以解释此前20/24线程优于96/168线程、跨NUMA带宽不扩展、大量非自愿切换和约
+5--10 ms barrier拖尾。此前完整vLLM跨NUMA性能结论需要在修复后重新测量；独立kernel
+benchmark和不触发Ascend自动绑核的replay不因此失效。
+
+主要变化：
+
+- CPU MoE开启时，Ascend CPU binding枚举EngineCore进程线程，只把非`vmoe_c*`线程放到
+  NPU main CPU池；ACL/release专用绑核与NPU IRQ绑核保持不变；
+- 单线程绑定使用`os.sched_setaffinity()`，避免为上百个线程各启动一次`taskset`子进程；
+- 跳过整进程`migratepages`，保护离线packed/NUMA first-touch形成的CPU expert权重placement；
+- 绑定完成后读取每个`vmoe_c<cpu>`的实际affinity，必须精确等于名称编码的单个CPU，否则
+  engine初始化立即失败；
+- profile不再把EngineCore主线程affinity误标成worker affinity，新增实际CPU MoE worker
+  数量、CPU union和mismatch计数。
+
+CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q \
+  tests/ut/device_allocator/test_cpu_binding.py \
+  tests/ut/ops/fused_moe/cpu_offload \
+  tests/ut/benchmarks
+结果：245 passed，14 warnings
+Python py_compile：通过
+git diff --check：通过
+```
+
+首次未关闭Torch设备后端自动加载的pytest在当前shell中加载`torch_npu`失败，未进入测试；
+显式source CANN环境并设置`TORCH_DEVICE_BACKEND_AUTOLOAD=0`后测试通过。14个warning均为既有
+`torch.jit.script_method`弃用提示。当前环境没有安装ruff，因此未执行ruff；没有重编optional
+CPU extension，也没有启动模型服务或NPU测试。
+
+下一步：用户用`SCHED_OTHER`先重跑24/96线程baseline。新的profile必须显示CPU MoE worker
+affinity mismatch为0，worker CPU union与配置拓扑一致；确认后再重新评估多NUMA scaling、
+内存带宽和此前约5 ms调度拖尾。
+
+补充测试工具变化：`run_prefill_curve.py`新增`--numa-backend packed_numa_tp`，允许离线
+packed sidecar在同一个engine中依次执行128/2048/4096 token曲线，每个输入独立预热并重复
+测量，避免为仅改变输入长度额外加载三次模型。worker参数构造同时补齐新profile trace字段，
+并确保`packed_numa_tp`继承显式CPUSET。新增driver单元测试覆盖单engine矩阵和worker参数。

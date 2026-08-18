@@ -24,6 +24,7 @@ from typing import Any, Sequence
 
 import torch
 
+from vllm_ascend.cpu_binding import snapshot_process_cpu_moe_worker_affinity
 from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import (
     BUCKET_NAMES,
     MULTI_TOKEN_BUCKET,
@@ -576,6 +577,7 @@ def snapshot_cpu_moe_runtime(model: torch.nn.Module) -> dict[str, Any]:
         "cpu_affinity": (
             sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
         ),
+        "cpu_moe_worker_affinity": snapshot_process_cpu_moe_worker_affinity(),
         "process_status": process_status,
         "layer_count": len(layers),
         "expert_tensors": first_layer,
