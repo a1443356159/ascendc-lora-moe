@@ -33,7 +33,7 @@
 | `feature/cpu-moe-persistent-numa-pool` | `c83e3d45` | 持久 NUMA executor、Prefill scaling/replay 与动态队列 | 已提交 |
 | `feature/cpu-moe-kt-task-scheduler` | `c83e3d45` | KT 风格 Prefill 分阶段投影任务调度 | `THIS COMMIT` |
 | `fix/cpu-moe-preserve-numa-affinity` | `1cbe8181` | 修复Ascend自动绑核覆盖CPU MoE跨NUMA worker与权重placement | 已提交 |
-| `fix/cpu-moe-numa-local-packed-load` | `1cbe8181` | 离线packed权重启动时按执行拓扑重建物理NUMA placement | `THIS COMMIT` |
+| `fix/cpu-moe-numa-local-packed-load` | `1cbe8181` | 离线packed权重启动时按执行拓扑重建物理NUMA placement | 已实现并实测 |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -1401,7 +1401,7 @@ packed sidecar在同一个engine中依次执行128/2048/4096 token曲线，每�
 
 ## `fix/cpu-moe-numa-local-packed-load`
 
-### `THIS COMMIT` — `fix(moe): restore NUMA locality for packed weights`
+### `cc13a29a` — `fix(moe): restore NUMA locality for packed weights`
 
 目标：修复离线packed sidecar只保存逻辑node维度、运行时却把safetensors文件映射直接用于
 计算，导致物理页由page cache和首次缺页线程决定的问题。此前独立7-NUMA Decode shape测试
@@ -1446,3 +1446,37 @@ git diff --check：通过
 Qwen3-VL实际数GB级分片可忽略。下一步由用户重编扩展后先跑扩展正确性测试，再用相同
 CPUSET重跑Decode profile，核对worker affinity mismatch为0、逐层重落页日志和Decode GEMV
 聚合带宽是否脱离此前约`38 GB/s`的集中放置水平。
+
+### `THIS COMMIT` — `docs(moe): record packed NUMA locality results`
+
+用户重编轻量CPU扩展后，在NPU3、96个persistent worker、7个NUMA node、每node 4个
+Decode worker的相同配置下完成三轮真实profile：
+
+```text
+/workspace/lyt/results/cpu-moe-profile/
+20260818T125414Z-p0-in128-out16-r3
+```
+
+与修复前`20260818T100923Z-p0-in128-out16-r1`对比：
+
+| 指标 | 修复前 | 修复后稳定值 | 变化 |
+| --- | ---: | ---: | ---: |
+| Decode tokens/s | 3.053 | 4.16 | +36% |
+| ITL | 327.5 ms | 240.5 ms | -27% |
+| Decode backend/token | 210.1 ms | 126.5 ms | -40% |
+| Decode GEMM/token | 190.6 ms | 107.2 ms | -44% |
+| Decode最低权重带宽 | 38.0 GB/s | 67.6 GB/s | +78% |
+
+三轮Decode为`4.126/4.149/4.168 token/s`，从第一轮即稳定；96个CPU MoE worker的
+affinity mismatch为0。该结果强烈支持“旧file-backed packed权重物理页集中或远端”是
+主要瓶颈之一，但不能直接证明每个tensor page的实际node。当前带宽仍只有独立正确local
+placement微基准`133.06 GB/s`的约一半。
+
+Prefill backend为`2.728/1.538/1.226 s`，其中W2 GEMM从`1.912 s`依次降到
+`0.629/0.274 s`。这种跨request热化可能来自残余页面迁移、内存冷态或计时归因，不能只用
+性能结果区分。最终RSS/HWM约`248/252 GB`，高于修复前约`171 GB`，符合匿名运行时权重
+全部物化的预期；启动到首轮结束约6分钟，没有观察到相对旧运行的明显启动回退。
+
+下一步不再盲跑同一profile。新增进程内物理页审计：用Linux`move_pages`查询而不迁移，分别
+抽样owner-EP与NUMA-TP权重，输出expected-node到actual-node矩阵和local ratio；在加载后及
+warmup后各采集一次，以判断剩余`67.6 -> 133 GB/s`差距是否仍由物理placement造成。
