@@ -121,6 +121,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--cpu-numa-page-audit",
+        action="store_true",
+        help=(
+            "Query sampled owner-EP and NUMA-TP physical page nodes after "
+            "load, after warmup, and after measured requests. The audit "
+            "does not migrate pages or enter request timing."
+        ),
+    )
+    parser.add_argument(
         "--scheduler-trace-root",
         type=Path,
         help="Explicit tracefs mount; defaults to /sys/kernel/tracing.",
@@ -182,6 +191,10 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError(f"{args.cpu_backend} requires --cpu-cpuset")
     if args.cpu_worker_trace and args.cpu_backend != "packed_numa_tp":
         raise ValueError("cpu-worker-trace requires cpu-backend=packed_numa_tp")
+    if args.cpu_numa_page_audit and args.cpu_backend != "packed_numa_tp":
+        raise ValueError(
+            "cpu-numa-page-audit requires cpu-backend=packed_numa_tp"
+        )
     if args.cpu_scheduler_trace and args.cpu_backend != "packed_numa_tp":
         raise ValueError(
             "cpu-scheduler-trace requires cpu-backend=packed_numa_tp"
@@ -248,6 +261,7 @@ def print_plan(args: argparse.Namespace) -> None:
                 "worker_trace": args.cpu_worker_trace,
                 "worker_scheduler_attribution": args.cpu_worker_trace,
                 "linux_scheduler_trace": args.cpu_scheduler_trace,
+                "numa_page_audit": args.cpu_numa_page_audit,
                 "scheduler_trace_cpus": args.scheduler_trace_cpus,
                 "scheduler_trace_buffer_kb": args.scheduler_trace_buffer_kb,
                 "max_num_batched_tokens": args.max_num_batched_tokens,
@@ -405,10 +419,33 @@ def run_profile_workload(
         snapshot_cpu_moe_backend_metrics,
         snapshot_cpu_moe_runtime,
     )
+    from vllm_ascend.ops.fused_moe.cpu_offload.numa_page_audit import (
+        render_numa_page_audits_markdown,
+        snapshot_cpu_moe_numa_page_placement,
+    )
     from vllm_ascend.ops.fused_moe.cpu_offload.phase_metrics import (
         reset_cpu_moe_phase_metrics,
         snapshot_cpu_moe_phase_metrics,
     )
+
+    page_audits: list[dict[str, Any]] = []
+
+    def capture_page_audit(stage: str) -> None:
+        results = llm.apply_model(snapshot_cpu_moe_numa_page_placement)
+        if len(results) != 1:
+            raise RuntimeError("NUMA page audit requires exactly one worker")
+        report = results[0]
+        report["stage"] = stage
+        page_audits.append(report)
+        write_json(output_dir / "numa_page_audit.json", page_audits)
+        (output_dir / "numa_page_audit_summary.md").write_text(
+            render_numa_page_audits_markdown(page_audits), encoding="utf-8"
+        )
+        ratios = ", ".join(
+            f"{name}={layout['local_ratio']:.3%}"
+            for name, layout in report.get("layouts", {}).items()
+        )
+        print(f"NUMA page audit {stage}: {ratios}", flush=True)
 
     prompt_token_ids, sampling_params = build_profile_workload(
         llm,
@@ -416,6 +453,8 @@ def run_profile_workload(
         output_tokens=output_tokens,
         seed=args.seed,
     )
+    if args.cpu_numa_page_audit:
+        capture_page_audit("after_load")
     for warmup_index in range(1, args.warmup_runs + 1):
         print(
             f"Warmup {warmup_index}/{args.warmup_runs}: metrics are not recorded",
@@ -426,6 +465,8 @@ def run_profile_workload(
             sampling_params=sampling_params,
             use_tqdm=False,
         )
+    if args.cpu_numa_page_audit and args.warmup_runs:
+        capture_page_audit("after_warmup")
 
     profiles = []
     summaries = []
@@ -542,6 +583,9 @@ def run_profile_workload(
             flush=True,
         )
 
+    if args.cpu_numa_page_audit:
+        capture_page_audit("after_requests")
+
     comparison = build_repeated_profile_summary(summaries)
     write_json(output_dir / "requests.json", requests)
     write_json(
@@ -560,6 +604,7 @@ def run_profile_workload(
         "profiles": profiles,
         "summaries": summaries,
         "requests": requests,
+        "numa_page_audits": page_audits,
     }
 
 

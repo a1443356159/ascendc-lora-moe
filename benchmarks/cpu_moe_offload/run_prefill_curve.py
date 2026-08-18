@@ -194,6 +194,7 @@ def build_worker_profile_args(args: argparse.Namespace) -> argparse.Namespace:
         ),
         cpu_worker_trace=False,
         cpu_scheduler_trace=False,
+        cpu_numa_page_audit=False,
         scheduler_trace_root=None,
         scheduler_trace_cpus=None,
         scheduler_trace_buffer_kb=8192,

@@ -26,6 +26,11 @@ from vllm_ascend.ops.fused_moe.cpu_offload.config import (
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_page_audit import (
+    OWNER_SAMPLES_PER_EXPERT,
+    TP_SAMPLES_PER_NODE,
+    audit_tensor_numa_placement,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.packed_weights import (
     load_packed_expert_layer,
 )
@@ -73,6 +78,8 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 f"[0,{MAX_DECODE_SPIN_US}], got {decode_spin_us}"
             )
         self.decode_spin_us = decode_spin_us
+        self._owner_w13: torch.Tensor | None = None
+        self._owner_w2: torch.Tensor | None = None
         self._tp_w13: torch.Tensor | None = None
         self._tp_w2: torch.Tensor | None = None
 
@@ -89,7 +96,10 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         # Keep the proven owner-EP representation for Prefill while the new
         # NUMA-TP path is measured independently on decode. This intentionally
         # doubles packed CPU expert storage in the experimental backend.
-        return super().prepare_weights(w13_weight, w2_weight)
+        self._owner_w13, self._owner_w2 = super().prepare_weights(
+            w13_weight, w2_weight
+        )
+        return self._owner_w13, self._owner_w2
 
     def load_prepacked_weights(
         self,
@@ -119,6 +129,8 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
                 *mapped_weights, cpu_ids, node_offsets
             )
         )
+        self._owner_w13 = owner_w13
+        self._owner_w2 = owner_w2
         relocation_seconds = time.perf_counter() - relocation_started
         relocated_bytes = sum(
             tensor.numel() * tensor.element_size()
@@ -142,6 +154,51 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         if len(self.executor_stats) != 4:
             raise RuntimeError("Persistent NUMA executor returned invalid stats")
         return owner_w13, owner_w2
+
+    def snapshot_numa_page_placement(self) -> dict[str, object]:
+        """Query sampled physical pages without moving runtime weights."""
+        weights = {
+            "owner_w13": self._owner_w13,
+            "owner_w2": self._owner_w2,
+            "numa_tp_w13": self._tp_w13,
+            "numa_tp_w2": self._tp_w2,
+        }
+        if any(tensor is None for tensor in weights.values()):
+            raise RuntimeError("NUMA page audit requires prepared packed weights")
+        node_ids = list(self.topology.node_ids)
+        assert self._owner_w13 is not None
+        assert self._owner_w2 is not None
+        assert self._tp_w13 is not None
+        assert self._tp_w2 is not None
+        owner_nodes = [
+            node_ids[expert % len(node_ids)]
+            for expert in range(int(self._owner_w13.shape[0]))
+        ]
+        return {
+            "topology": self.topology.as_dict(),
+            "layouts": {
+                "owner_w13": audit_tensor_numa_placement(
+                    self._owner_w13,
+                    owner_nodes,
+                    samples_per_region=OWNER_SAMPLES_PER_EXPERT,
+                ),
+                "owner_w2": audit_tensor_numa_placement(
+                    self._owner_w2,
+                    owner_nodes,
+                    samples_per_region=OWNER_SAMPLES_PER_EXPERT,
+                ),
+                "numa_tp_w13": audit_tensor_numa_placement(
+                    self._tp_w13,
+                    node_ids,
+                    samples_per_region=TP_SAMPLES_PER_NODE,
+                ),
+                "numa_tp_w2": audit_tensor_numa_placement(
+                    self._tp_w2,
+                    node_ids,
+                    samples_per_region=TP_SAMPLES_PER_NODE,
+                ),
+            },
+        }
 
     def forward(
         self,

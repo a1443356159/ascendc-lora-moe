@@ -12,12 +12,16 @@
 #include <ATen/ATen.h>
 #include <omp.h>
 #include <pybind11/pybind11.h>
+#include <sys/syscall.h>
 #include <torch/library.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <tuple>
 #include <vector>
 
@@ -34,6 +38,8 @@ void CheckThreads(int64_t threads) {
   TORCH_CHECK(threads > 0, "threads must be positive, got ", threads);
   TORCH_CHECK(threads <= 256, "threads must not exceed 256, got ", threads);
 }
+
+constexpr int64_t kUnsampledNumaPage = std::numeric_limits<int64_t>::min();
 
 void CopyContiguousPartition(const float* source, float* destination,
                              int64_t elements, int partition,
@@ -436,6 +442,91 @@ RehomePrepackedWeightsNuma(const at::Tensor& owner_w13,
           local_numa_tp_w2};
 }
 
+at::Tensor SampleTensorNumaNodes(const at::Tensor& tensor,
+                                 at::IntArrayRef region_offsets,
+                                 int64_t samples_per_region) {
+  TORCH_CHECK(tensor.device().is_cpu(), "tensor must be on CPU");
+  TORCH_CHECK(tensor.is_contiguous(), "tensor must be contiguous");
+  TORCH_CHECK(region_offsets.size() >= 2,
+              "region_offsets must describe at least one region");
+  TORCH_CHECK(region_offsets.front() == 0,
+              "region_offsets must start at zero");
+  TORCH_CHECK(region_offsets.back() == tensor.numel(),
+              "region_offsets must end at tensor.numel()");
+  TORCH_CHECK(samples_per_region > 0 && samples_per_region <= 4096,
+              "samples_per_region must be in [1,4096]");
+  for (std::size_t index = 1; index < region_offsets.size(); ++index) {
+    TORCH_CHECK(region_offsets[index] > region_offsets[index - 1],
+                "region_offsets must be strictly increasing");
+  }
+
+  const int64_t regions = static_cast<int64_t>(region_offsets.size()) - 1;
+  TORCH_CHECK(regions <= 16384,
+              "NUMA page audit supports at most 16384 regions");
+  TORCH_CHECK(regions <= 1048576 / samples_per_region,
+              "NUMA page audit supports at most 1048576 samples per call");
+  at::Tensor result = at::full(
+      {regions, samples_per_region}, kUnsampledNumaPage,
+      at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+
+  const long page_size_long = sysconf(_SC_PAGESIZE);
+  TORCH_CHECK(page_size_long > 0,
+              "Unable to query page size for NUMA page audit");
+  const std::uintptr_t page_size =
+      static_cast<std::uintptr_t>(page_size_long);
+  const std::uintptr_t tensor_begin =
+      reinterpret_cast<std::uintptr_t>(tensor.data_ptr());
+  const std::uintptr_t element_size = tensor.element_size();
+  std::vector<void*> pages;
+  std::vector<int64_t> output_slots;
+  pages.reserve(static_cast<std::size_t>(regions * samples_per_region));
+  output_slots.reserve(pages.capacity());
+
+  for (int64_t region = 0; region < regions; ++region) {
+    const std::uintptr_t byte_begin =
+        tensor_begin + region_offsets[region] * element_size;
+    const std::uintptr_t byte_end =
+        tensor_begin + region_offsets[region + 1] * element_size;
+    const std::uintptr_t aligned_begin =
+        (byte_begin + page_size - 1) / page_size * page_size;
+    const std::uintptr_t aligned_end = byte_end / page_size * page_size;
+    if (aligned_end <= aligned_begin) {
+      continue;
+    }
+    const int64_t full_pages =
+        static_cast<int64_t>((aligned_end - aligned_begin) / page_size);
+    const int64_t sample_count =
+        std::min(samples_per_region, full_pages);
+    for (int64_t sample = 0; sample < sample_count; ++sample) {
+      const int64_t page_index =
+          ((2 * sample + 1) * full_pages) / (2 * sample_count);
+      pages.push_back(reinterpret_cast<void*>(
+          aligned_begin + static_cast<std::uintptr_t>(page_index) * page_size));
+      output_slots.push_back(region * samples_per_region + sample);
+    }
+  }
+  if (pages.empty()) {
+    return result;
+  }
+
+#if defined(SYS_move_pages)
+  std::vector<int> statuses(pages.size(), 0);
+  errno = 0;
+  const long query_result =
+      syscall(SYS_move_pages, 0, static_cast<unsigned long>(pages.size()),
+              pages.data(), nullptr, statuses.data(), 0);
+  TORCH_CHECK(query_result == 0,
+              "move_pages NUMA query failed with errno=", errno);
+  int64_t* output = result.data_ptr<int64_t>();
+  for (std::size_t index = 0; index < statuses.size(); ++index) {
+    output[output_slots[index]] = statuses[index];
+  }
+#else
+  TORCH_CHECK(false, "move_pages is not available on this Linux build");
+#endif
+  return result;
+}
+
 at::Tensor PackedGemm(const at::Tensor& input,
                       const at::Tensor& packed_weight, int64_t threads) {
   CheckCpuFloatContiguous(input, "input");
@@ -485,6 +576,9 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
       "owner_w2, Tensor numa_tp_w13, Tensor numa_tp_w2, int[] cpu_ids, "
       "int[] node_offsets) -> (Tensor, Tensor, Tensor, Tensor)");
   ops.def(
+      "cpu_moe_sample_tensor_numa_nodes(Tensor tensor, int[] region_offsets, "
+      "int samples_per_region) -> Tensor");
+  ops.def(
       "cpu_moe_packed_gemm(Tensor input, Tensor packed_weight, int threads=1) "
       "-> Tensor");
 }
@@ -497,6 +591,8 @@ TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
            &vllm_ascend::cpu_moe::PackWeightsNumaTp);
   ops.impl("cpu_moe_rehome_prepacked_weights_numa",
            &vllm_ascend::cpu_moe::RehomePrepackedWeightsNuma);
+  ops.impl("cpu_moe_sample_tensor_numa_nodes",
+           &vllm_ascend::cpu_moe::SampleTensorNumaNodes);
   ops.impl("cpu_moe_packed_gemm", &vllm_ascend::cpu_moe::PackedGemm);
 }
 

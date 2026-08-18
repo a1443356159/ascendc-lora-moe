@@ -360,6 +360,40 @@ def test_prepacked_backend_rehomes_mapped_weights_before_use(monkeypatch):
     assert backend.executor_stats == (4, 2, 4, 1)
 
 
+def test_numa_page_audit_uses_owner_and_tp_region_contracts(monkeypatch):
+    backend = PackedNumaTpCpuMoEBackend.__new__(PackedNumaTpCpuMoEBackend)
+    backend.topology = SimpleNamespace(
+        node_ids=(0, 2),
+        as_dict=lambda: {"node_ids": [0, 2]},
+    )
+    backend._owner_w13 = torch.empty(4, 8)
+    backend._owner_w2 = torch.empty(4, 4)
+    backend._tp_w13 = torch.empty(2, 4, 4)
+    backend._tp_w2 = torch.empty(2, 4, 2)
+    calls = []
+
+    def fake_audit(tensor, expected_nodes, *, samples_per_region):
+        calls.append((tensor, expected_nodes, samples_per_region))
+        return {"local_ratio": 1.0}
+
+    monkeypatch.setattr(
+        numa_tp_backend,
+        "audit_tensor_numa_placement",
+        fake_audit,
+    )
+
+    report = backend.snapshot_numa_page_placement()
+
+    assert report["topology"] == {"node_ids": [0, 2]}
+    assert [call[1] for call in calls] == [
+        [0, 2, 0, 2],
+        [0, 2, 0, 2],
+        [0, 2],
+        [0, 2],
+    ]
+    assert [call[2] for call in calls] == [2, 2, 64, 64]
+
+
 def test_method_uses_direct_loader_instead_of_online_pack(tmp_path):
     class FakePackedBackend:
         threads = 8

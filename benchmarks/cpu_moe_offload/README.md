@@ -161,6 +161,14 @@ each complete expert on its Prefill owner node, while the NUMA-TP copy places
 each Decode shard on the node represented by its leading index. This version
 still does not bypass the original vLLM checkpoint loader.
 
+To verify physical placement rather than infer it from bandwidth, add
+`--cpu-numa-page-audit` to `run_cpu_profile.py`. The profiler queries sampled
+pages after engine load, after configured warmups, and after measured requests,
+then writes `numa_page_audit.json` and `numa_page_audit_summary.md`. Linux
+`move_pages` is used in query-only mode; pages are not migrated and audit time
+is outside request timing. See `docs/cpu-moe-numa-page-audit.md` for the exact
+command and expected-node to actual-node matrix interpretation.
+
 If the model is not present yet, download it from ModelScope with the workspace
 helper. It uses a separate Python environment under `/workspace/lyt/.venvs`, so
 it does not change the vLLM environment:

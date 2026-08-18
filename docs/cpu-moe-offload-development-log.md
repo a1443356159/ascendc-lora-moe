@@ -34,6 +34,7 @@
 | `feature/cpu-moe-kt-task-scheduler` | `c83e3d45` | KT 风格 Prefill 分阶段投影任务调度 | `THIS COMMIT` |
 | `fix/cpu-moe-preserve-numa-affinity` | `1cbe8181` | 修复Ascend自动绑核覆盖CPU MoE跨NUMA worker与权重placement | 已提交 |
 | `fix/cpu-moe-numa-local-packed-load` | `1cbe8181` | 离线packed权重启动时按执行拓扑重建物理NUMA placement | 已实现并实测 |
+| `feature/cpu-moe-numa-page-audit` | `a1524811` | 直接抽样验证owner-EP与NUMA-TP运行时物理页位置 | `THIS COMMIT` |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -1480,3 +1481,48 @@ Prefill backend为`2.728/1.538/1.226 s`，其中W2 GEMM从`1.912 s`依次降到
 下一步不再盲跑同一profile。新增进程内物理页审计：用Linux`move_pages`查询而不迁移，分别
 抽样owner-EP与NUMA-TP权重，输出expected-node到actual-node矩阵和local ratio；在加载后及
 warmup后各采集一次，以判断剩余`67.6 -> 133 GB/s`差距是否仍由物理placement造成。
+
+## `feature/cpu-moe-numa-page-audit`
+
+### `THIS COMMIT` — `test(moe): audit packed weight NUMA pages`
+
+目标：把“NUMA placement是否正确”从性能推断变成直接、可重复的进程内物理页抽样实验，并
+且不把查询开销混入正式request计时。
+
+主要变化：
+
+- optional CPU扩展新增`cpu_moe_sample_tensor_numa_nodes`。它接收连续tensor、等分region边界
+  和每region样本数，选择region内部的完整物理页并通过`move_pages(pid=0,nodes=NULL)`批量
+  查询；不申请目标node、不迁移页面；
+- owner-EP按完整expert划分region并使用`expert_id % node_count`映射到真实Linux node ID；
+  W13/W2每expert抽2页；
+- NUMA-TP按首维node shard划分region，W13/W2每shard抽64页；当前模型每stage合计约
+  67584个页样本；
+- EngineCore侧汇总每层和全模型的sample/local/remote/error、local ratio、最差layer以及
+  expected→actual矩阵；仅记录不完全local的region详情，避免正确结果产生过大的JSON；
+- profile新增`--cpu-numa-page-audit`，只允许`packed_numa_tp`。分别在`after_load`、可选
+  `after_warmup`和`after_requests`采集，且每次完成立即持久化JSON和Markdown；
+- audit位于request timer之外，不修改page policy或CPU worker调度。已有packed sidecar格式
+  不变，无需重新离线转换，只需重编轻量CPU扩展；
+- 完整命令、输出字段和判读方式记录在`docs/cpu-moe-numa-page-audit.md`。
+
+CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/ops/fused_moe/cpu_offload \
+  tests/ut/benchmarks/test_cpu_moe_profile_common.py \
+  tests/ut/benchmarks/test_cpu_moe_prefill_curve_driver.py \
+  tests/ut/device_allocator/test_cpu_binding.py
+结果：212 passed，14 skipped，14 warnings
+
+torch_binding.cpp：g++ -std=c++17 -fopenmp -Wall -Wextra -Werror \
+  -fsyntax-only通过
+Python compileall、profile --print-plan、git diff --check：通过
+本机直接syscall查询匿名页：返回成功，物理node status=7
+```
+
+14个skip包含等待重编后的新页审计op测试；14个warning均为既有TorchScript弃用提示。遵照
+仓库约束没有重编optional extension、没有启动模型或NPU测试。已知限制：这是均匀抽样而非
+扫描全部页面；容器若禁止`move_pages`会明确以errno失败，不能静默输出伪造的local ratio。
+下一步由用户重编扩展并执行文档中的单engine三阶段审计命令。

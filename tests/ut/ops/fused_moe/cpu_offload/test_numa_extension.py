@@ -85,6 +85,7 @@ def _require_numa_tp_extension() -> None:
         for name in (
             "cpu_moe_pack_weights_numa_tp",
             "cpu_moe_rehome_prepacked_weights_numa",
+            "cpu_moe_sample_tensor_numa_nodes",
             "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
         )
         if not hasattr(torch.ops._C_ascend, name)
@@ -130,6 +131,33 @@ def test_rehome_prepacked_weights_rejects_wrong_tp_node_count() -> None:
             torch.empty(1, 4, 2, 6, 4),
             cpu_ids,
             node_offsets,
+        )
+
+
+def test_numa_page_sampler_returns_resident_nodes_without_moving_pages() -> None:
+    _require_numa_tp_extension()
+    tensor = torch.ones(2 * 1024 * 1024, dtype=torch.float32)
+
+    statuses = torch.ops._C_ascend.cpu_moe_sample_tensor_numa_nodes(
+        tensor,
+        [0, tensor.numel() // 2, tensor.numel()],
+        8,
+    )
+
+    assert tuple(statuses.shape) == (2, 8)
+    assert statuses.dtype == torch.int64
+    assert torch.all(statuses >= 0)
+
+
+def test_numa_page_sampler_rejects_incomplete_regions() -> None:
+    _require_numa_tp_extension()
+    tensor = torch.ones(4096, dtype=torch.float32)
+
+    with pytest.raises(RuntimeError, match="tensor.numel"):
+        torch.ops._C_ascend.cpu_moe_sample_tensor_numa_nodes(
+            tensor,
+            [0, tensor.numel() - 1],
+            1,
         )
 
 
