@@ -118,6 +118,44 @@ Decode重点看：
 埋点，因此包含图外router/Top-K与MoE wrapper、NPU子图、采样、调度以及尚未细分的运行时
 开销。最终性能仍应与同配置`compile/off`结果交叉验证。
 
+## NPU 6详细Profile结果
+
+提交`484b9dbf`在NPU 6完成128-token输入、32-token输出、一次warmup和三次测量。原始结果位于：
+
+```text
+/workspace/lyt/results/cpu-moe-compile-profile/
+  20260818T175352Z-p0-in128-out32-r3/
+```
+
+Run 2/3稳定值为约`191.4 ms ITL / 5.22 tok/s`，TTFT为`1.22--1.26 s`。同一compile实现关闭
+observer时此前约为`168 ms / 5.93 tok/s`；因此详细profile结果用于时间归因，不能作为最终
+吞吐。Run 3每个Decode token的主要时间为：
+
+| 区间 | 时间 |
+| --- | ---: |
+| CPU offload总计 | 123.76 ms |
+| D2H | 13.06 ms |
+| CPU phase | 105.10 ms |
+| H2D | 5.42 ms |
+| CPU backend | 86.75 ms |
+| W13 GEMV | 45.97 ms |
+| W2 GEMV | 21.31 ms |
+| Weighted reduction | 17.31 ms |
+| Backend外层差值 | 18.35 ms |
+| ITL减去CPU offload | 约67.8 ms |
+
+`backend外层差值`包含详细metrics返回、Python/C++边界和指标聚合，可能解释observer-on相对
+observer-off的大部分约23 ms差距。不能把它全部视为生产执行开销。
+
+本次profile还直接确认：persistent executor每个NUMA实际拥有13--14个worker，但Decode
+team固定为4个active worker。GEMV最低估算聚合带宽只有约`107.7 GB/s`，与单NUMA实验中
+4-worker未打满节点带宽的现象一致。因此下一阶段优先增加node内expert/output-tile任务并行，
+而不是先替换1x16 GEMV微内核。
+
+另一个待办是CPU亲和性存在重叠：EngineCore允许CPU为`122-141`，NUMA5的CPU MoE worker
+使用`120-133`，两者重叠`122-133`共12核。当前数据没有显示它是首要瓶颈，暂不修改；后续
+扩大Decode active team或分析NUMA straggler时必须重新隔离并做A/B。
+
 ## 限制
 
 - 仅支持`packed_numa_tp`、单NPU、TP/EP/PP为1；

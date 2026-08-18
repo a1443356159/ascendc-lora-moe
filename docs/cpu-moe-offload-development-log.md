@@ -1760,3 +1760,24 @@ Python py_compile、git diff --check：通过
 ACLGraph；当前环境未安装ruff，因此未执行ruff。下一步由用户在空闲NPU上运行文档中的
 repeat-3详细profile，再与同配置compile/off端到端结果交叉分析observer开销和non-MoE
 剩余时间。
+
+### `THIS COMMIT` — `docs(moe): record compile profile bottlenecks`
+
+NPU 6真实`compile+detailed`测试完成。128-token输入和32-token输出的Run 2/3稳定在约
+`191.4 ms ITL / 5.22 tok/s`，TTFT为`1.22--1.26 s`。由于同一compile实现关闭observer时约为
+`168 ms / 5.93 tok/s`，本轮只用于归因，不把observer-on吞吐作为性能回退。
+
+Run 3每个Decode token测得CPU offload总计`123.76 ms`：D2H `13.06 ms`、CPU phase
+`105.10 ms`、H2D `5.42 ms`。CPU backend为`86.75 ms`，其中W13/W2 GEMV分别为
+`45.97/21.31 ms`，weighted reduction为`17.31 ms`；backend外层还有`18.35 ms`，包含
+metrics返回、Python/C++边界和指标聚合，可能解释详细profile的大部分额外开销。
+
+调度数据确认96个persistent worker分布到7个NUMA、每node 13--14个，但Decode每node只激活
+4个worker。GEMV最低估算聚合带宽约`107.7 GB/s`，因此下一步优先进行node内
+expert/output-tile二维任务分解，而不是先替换微内核。
+
+亲和性审计还发现EngineCore的`122-141`与NUMA5 CPU MoE worker的`120-133`重叠12核。
+当前不修改：现有profile没有证明它是主要瓶颈，后续扩大active team或分析straggler时再做
+隔离A/B。详细表格、原始结果路径和判读限制已追加到`docs/cpu-moe-compile-profile.md`。
+
+本提交仅修改文档；没有重新运行模型、NPU或CPU测试。`git diff --check`通过。
