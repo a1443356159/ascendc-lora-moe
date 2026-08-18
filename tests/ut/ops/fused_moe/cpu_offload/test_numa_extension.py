@@ -26,6 +26,8 @@ from vllm_ascend.ops.fused_moe.cpu_offload.reference_backend import (
     TorchReferenceCpuMoEBackend,
 )
 
+WAKEUP_STRESS_SUBMISSIONS = 2048
+
 
 def _available_test_cpus() -> tuple[list[int], list[int], str]:
     affinity = sorted(os.sched_getaffinity(0))
@@ -82,7 +84,7 @@ def _require_numa_tp_extension() -> None:
         name
         for name in (
             "cpu_moe_pack_weights_numa_tp",
-            "cpu_moe_packed_forward_numa_tp_decode_hybrid_spin",
+            "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
         )
         if not hasattr(torch.ops._C_ascend, name)
     ]
@@ -154,6 +156,14 @@ def test_numa_tp_backend_matches_reference_and_preserves_prefill(
 
     torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
     assert actual.dtype == dtype
+    if tokens == 1:
+        # The output-ready call may return before non-critical workers have
+        # unwound. A back-to-back Decode call must drain the prior context
+        # before reusing it and preserve the numerical result.
+        repeated = backend.forward(
+            hidden_states, topk_ids, topk_weights, packed_w13, packed_w2
+        )
+        torch.testing.assert_close(repeated, expected, rtol=2e-3, atol=2e-3)
 
 
 def test_numa_tp_decode_collects_fixed_worker_timeline() -> None:
@@ -183,10 +193,22 @@ def test_numa_tp_decode_collects_fixed_worker_timeline() -> None:
     assert len(traces) == 1
     rows = traces[0]["rows"]
     assert len(rows) == 2
-    assert all(len(row) == 12 for row in rows)
+    assert all(len(row) == 26 for row in rows)
     assert {row[2] for row in rows}.issubset(set(cpu_ids))
-    assert all(row[3] <= row[4] <= row[5] <= row[7] <= row[8] for row in rows)
+    assert all(
+        row[3] <= row[4] <= row[5] <= row[6] <= row[7] <= row[11]
+        for row in rows
+    )
+    assert sum(row[8] >= 0 for row in rows) == 2
     assert sum(row[9] >= 0 for row in rows) == 1
+    assert sum(row[12] >= 0 for row in rows) == 1
+    assert all(row[13] > 0 for row in rows)
+    assert all(
+        row[14] <= row[15] <= row[16] <= row[17] <= row[18] <= row[19]
+        for row in rows
+    )
+    assert all(row[20] <= row[22] and row[21] <= row[23] for row in rows)
+    assert all(0 <= row[24] <= row[3] and row[25] in (0, 1) for row in rows)
 
 
 @pytest.mark.parametrize(("tokens", "topk"), [(1, 4), (7, 3), (33, 2)])
@@ -249,6 +271,35 @@ def test_persistent_executor_is_reused_across_backends_and_forwards() -> None:
     assert after_init[2] == len(cpu_ids)
     assert after_forward[2] == after_init[2]
     assert after_forward[3] == after_init[3] + 2
+
+
+def test_persistent_executor_repeated_submissions_do_not_lose_wakeup() -> None:
+    cpu_ids, node_offsets, cpu_set = _available_test_cpus()
+    backend = PackedNumaCpuMoEBackend(
+        threads=len(cpu_ids), cpu_set=cpu_set
+    )
+    generator = torch.Generator().manual_seed(17817)
+    weight13 = torch.randn(4, 16, 8, generator=generator)
+    weight2 = torch.randn(4, 8, 8, generator=generator)
+    packed13, packed2 = backend.prepare_weights(weight13, weight2)
+    hidden_states = torch.randn(1, 8, generator=generator)
+    topk_ids = torch.tensor([[0, 1]])
+    topk_weights = torch.tensor([[0.25, 0.75]])
+    anchor = torch.empty(0)
+    before = torch.ops._C_ascend.cpu_moe_init_persistent_numa_executor(
+        anchor, cpu_ids, node_offsets
+    ).tolist()
+
+    for _ in range(WAKEUP_STRESS_SUBMISSIONS):
+        output = backend.forward(
+            hidden_states, topk_ids, topk_weights, packed13, packed2
+        )
+
+    after = torch.ops._C_ascend.cpu_moe_init_persistent_numa_executor(
+        anchor, cpu_ids, node_offsets
+    ).tolist()
+    assert torch.isfinite(output).all()
+    assert after[3] == before[3] + WAKEUP_STRESS_SUBMISSIONS
 
 
 def test_prefill_reports_projection_sharded_task_queues() -> None:

@@ -1031,3 +1031,184 @@ Prefill backend       25.277 / 24.289 / 24.374 s
 当前分支继续使用`2dccf99a`中的原TeamBarrier和任务间5 ms hybrid-spin。若再次研究barrier，
 只考虑有界轮询加阻塞、WFE/SEV或futex等低一致性流量方案，并先在单层replay验证，禁止
 未经快速门槛直接运行完整模型。
+
+## `feature/cpu-moe-last-arriver-completion`
+
+### `THIS COMMIT` — `perf(moe): publish decode output from the last arriver`
+
+目标：执行两阶段同步优化的第一步。删除 `packed_numa_tp` Decode 的跨NUMA全员
+`TeamBarrier`，让最后一个完成有效W2计算的node worker直接规约并发布output-ready；
+本轮不修改GEMV、NUMA权重切片、Prefill或更细粒度任务队列。
+
+主要变化：
+
+- 每个NUMA使用node-local W2 completion counter，每个node的最后到达者再发布到全局
+  completed-node counter；非最后到达worker不再等待统一barrier release；
+- 全局最后到达node的worker完成最终routing-weight规约，并通过新
+  `PersistentNumaExecutor::RunUntilOutputReady`发布输出可用；
+- `RunContext`改为堆上共享所有权。output-ready返回后，下一次提交覆盖worker context前
+  必须先drain上一轮残余callback，从而把释放尾延迟隐藏在两层CPU MoE之间的NPU计算中，
+  同时避免tensor、lambda capture和task pointer悬空；异常路径保持同步drain；
+- 原同步`Run`和Prefill行为保持不变；新operator ABI为
+  `cpu_moe_packed_forward_numa_tp_decode_last_arriver`，避免旧扩展静默使用旧同步；
+- worker trace升级为schema v2：删除global-barrier字段，新增W2 end、每node completion
+  publish、全局output-ready lag和reduction时间；
+- CPU扩展数值测试增加back-to-back Decode context复用，并校验每node恰有一个publisher、
+  全局恰有一个reduction owner；
+- 设计、并发所有权、构建/profile命令和第二阶段进入条件记录在
+  `docs/cpu-moe-last-arriver-completion.md`。
+
+当前无NPU验证：
+
+```text
+CPU MoE与benchmark helper：141 passed，10 skipped，14 warnings
+persistent_numa_pool.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+numa_tp_fused_moe.cpp -Wall -Wextra -Werror -fsyntax-only：通过
+Python compileall与git diff --check：通过
+```
+
+10个skip包含等待optional CPU extension新ABI重编的NUMA-TP测试；14个warning均为环境既有
+`torch.jit.script_method`弃用提示。遵照仓库约束，本轮不重编extension、不启动NPU；
+新ABI数值测试和真实NPU3三轮profile等待用户执行。
+
+用户随后重编extension并完成NPU3三轮带trace profile，结果目录为
+`20260817T135908Z-p0-in128-out16-r3`。Decode为
+`1.834/1.859/1.820 token/s`，backend为`399.8/395.4/408.6 ms/token`；相对
+hybrid-spin基线`20260817T121012Z-p0-in128-out16-r3`的中位数约
+`1.868 token/s`、`403.7 ms/token`没有形成端到端有效提升。
+
+原global-barrier版本的layer末尾release lag P50/P95约为
+`5.025/5.036 ms`。last-arriver将output-ready前的对应尾延迟降至约
+`0.382/0.407 ms`，证明最终规约和output发布本身不需要5 ms；但下一层worker start skew
+从约`1.706/1.940 ms`恶化到`6.741/6.900 ms`，node barrier最大等待从
+`1.791/2.642 ms`恶化到`6.273/7.543 ms`。因此本轮只是把调度债务从上一层退出阶段搬到
+下一层启动/W13阶段，没有消除根因。
+
+仓库外CPU-only实验`/workspace/lyt/cpu-moe-sync-bench`进一步确认：独占CPU上的28-worker
+barrier和persistent pool尾延迟只有约`0.01 ms`；给每个worker绑定CPU增加一个持续
+runnable竞争线程后，barrier尾延迟立即进入`7.5-21 ms`范围，busy polling比
+`sched_yield`更差。这证明同CPU runqueue竞争可以复现同一类毫秒级拖尾，但尚不能证明
+真实vLLM/CANN运行时中具体由哪个线程竞争。
+
+为避免继续根据wall timestamp猜测，本提交同时把worker trace升级为schema v3：
+
+- 固定行从13列扩展为26列，增加每worker generation发布时间/parked状态、Linux TID、
+  W13/barrier/W2边界的
+  `CLOCK_THREAD_CPUTIME_ID`和整层前后的`getrusage(RUSAGE_THREAD)`上下文切换计数；
+- renderer按`wall - thread CPU`输出W13、node barrier、W2和worker lifetime的off-CPU
+  估计，并分别汇总到NUMA和具体Linux TID；
+- Perfetto lane改用真实Linux TID，事件参数携带绑定CPU、thread CPU time和off-CPU估计；
+- Markdown新增调度延迟表、最慢worker/TID表以及自愿/非自愿context switch分布；
+- operator ABI改为
+  `cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace`，确保旧extension不会静默
+  返回13列trace；正常未开启worker trace时不执行新增clock/getrusage/syscall采样。
+
+这一trace能回答“5 ms发生在哪个阶段、worker是否真正占用CPU、是否伴随自愿或非自愿
+切换”，但不能直接给出抢占者身份；若确认大量off-CPU且仍需归因到具体CANN/PyTorch线程，
+再使用内核`sched_switch/sched_wakeup`工具。
+
+本轮新增trace的CPU-only验证：worker renderer与CPU MoE/backend benchmark单元测试通过，
+Python `compileall`通过，`persistent_numa_pool.cpp`和`numa_tp_fused_moe.cpp`分别通过
+`-Wall -Wextra -Werror -fsyntax-only`，`git diff --check`通过。遵照仓库约束没有重编
+optional extension、没有启动NPU；新26列ABI的扩展数值测试和真实NPU3 profile等待用户执行。
+
+首次schema-v3真实profile启动于`20260817T152235Z-p0-in128-out16-r1`。EngineCore在
+`15:30:54`完成初始化并打印`Run 1/1: resetting metrics`，但到`15:40`仍未生成
+`run-01`。宿主机只读诊断显示：EngineCore有263线程、RSS约235 GiB，NPU3 AICore为0%，
+234线程睡在`futex_wait_queue_me`，仅3个线程runnable；3秒采样只消耗约3.06个CPU core，
+同时主线程等待futex。这与正常上一轮32.5秒请求完全不符，确认是CPU worker同步停滞而非
+权重加载或trace统计变慢。
+
+根因是新增dispatch trace错误复用了generation发布前的`parked`快照来决定是否notify：
+submitter读到`parked=false`后，worker可能恰好发布`parked=true`并在旧generation谓词上
+睡眠；submitter随后发布新generation却因旧快照为false不notify，造成永久丢唤醒。少量
+已经进入node barrier的worker因参与者缺失持续等待，形成宿主机观察到的“3个核心活跃、
+其余worker睡眠”。
+
+修复后，generation前的parked值只作为trace标签；generation release发布后必须重新
+acquire读取`state->parked`，严格恢复原no-lost-wakeup协议：要么submitter看到parked并
+notify，要么worker的condition-variable谓词看到新generation而不睡眠。新增2048次
+back-to-back persistent submission压力回归测试；修复源码重新通过C++
+`-Werror -fsyntax-only`，Python renderer/backend测试通过。压力测试需在用户重编修复后的
+optional extension后再次执行。该故障运行必须终止，重编后再做真实profile。
+
+## `feature/cpu-moe-offline-packed-weights`
+
+### `THIS COMMIT` — `perf(moe): load offline-packed CPU expert weights`
+
+目标：消除`packed_numa_tp`每次engine启动时对48层FP32 expert权重执行的两次全量在线
+packing。离线一次生成Prefill owner-EP和Decode NUMA-TP布局，运行时直接映射并严格校验，
+不修改CPU kernel、调度或数值精度。
+
+主要变化：
+
+- 新增`packed_weights.py`，用与C++相同的四列output block和intermediate NUMA-shard规则
+  生成owner W13/W2与NUMA-TP W13/W2；layout version独立编码，后续ABI变化必须显式升级；
+- 每层保存一个原子替换的safetensors文件；manifest与layer metadata共同记录源模型
+  config/index SHA256、模型维度、FP32 dtype、四个tensor shape、NUMA node count和layout版本；
+- 新增`convert_cpu_moe_experts_packed.py`，支持`--dry-run`、逐层分阶段进度、累计时间和
+  `--resume`；可从运行时CPU set与threads解析实际NUMA node count，减少人工配错；
+- 新增`VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH`。仅`packed_numa_tp`接受该变量，并拒绝与
+  原FP32 sidecar变量同时设置；默认未设置时完全保留在线packing路径；
+- `PackedNumaTpCpuMoEBackend.load_prepacked_weights()`直接加载两套布局，初始化既有persistent
+  executor，但不调用`cpu_moe_pack_weight_numa`或`cpu_moe_pack_weights_numa_tp`；
+- runtime按源模型fingerprint、kernel layout、模型shape和NUMA node count fail closed；CPU ID
+  可变化，但解析出的node count不同必须重新转换；
+- 使用和启动说明记录在`docs/cpu-moe-offline-packed-weights.md`以及benchmark README。
+
+真实FP32 sidecar只读dry-run结果：
+
+```text
+CPU set: 0-143,168-191
+runtime threads: 24
+resolved nodes: [0,1,2,3,4,5,7]
+threads per node: [4,4,4,3,3,3,3]
+layers: 48
+estimated packed artifact: 218.25 GiB
+```
+
+CPU-only验证：
+
+```text
+CPU MoE与相关benchmark helper回归：155 passed，14 warnings
+Python pack与当前已编译C++ owner和NUMA-TP pack逐元素一致：通过
+Python compileall：通过
+git diff --check：通过
+```
+
+14个warning均为环境既有`torch.jit.script_method`弃用提示。遵照仓库约束，本轮没有重编
+optional extension、没有写入218.25 GiB正式artifact、没有启动NPU。第一版仍让vLLM正常
+读取原始checkpoint后再替换expert参数；它消除post-load packing，但不跳过原BF16 expert
+checkpoint I/O。下一步由用户执行正式离线转换，然后比较在线/离线路径的模型load、48层
+finalize、profile和总启动时间。
+
+## `feature/cpu-moe-last-arriver-completion` 收尾
+
+### `THIS COMMIT` — `perf(moe): finalize NUMA-TP decode execution workflow`
+
+本提交将此前在同一ABI和运行路径上连续验证的三部分工作整理为可追溯基线：Decode
+last-arriver output-ready、schema-v3 worker timeline与丢唤醒修复，以及离线packed权重直接
+加载。它们共同构成后续Linux scheduler trace实验的起点；新实验不会继续叠加在未提交工作区。
+
+提交前实际验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/benchmarks/test_cpu_moe_worker_trace.py \
+  tests/ut/ops/fused_moe/cpu_offload/test_config_and_placement.py \
+  tests/ut/ops/fused_moe/cpu_offload/test_numa_extension.py \
+  tests/ut/ops/fused_moe/cpu_offload/test_reference_backend.py \
+  tests/ut/ops/fused_moe/cpu_offload/test_packed_weights.py
+结果：78 passed，14 warnings
+git diff --check：通过
+```
+
+第一次未设置`TORCH_DEVICE_BACKEND_AUTOLOAD=0`的CPU-only pytest在加载`torch_npu`时因当前
+沙箱不可见NPU运行库而终止，未进入测试收集；禁用设备后端自动加载后上述测试全部通过。
+本提交没有重编optional extension、没有启动模型服务或NPU测试。真实NPU结果沿用本节上方
+已经记录的用户运行；已知限制是last-arriver没有消除约5--8 ms的worker off-CPU拖尾，
+离线packed artifact仍需要约218.25 GiB磁盘空间。
+
+下一步从本提交建立独立scheduler-trace分支，采集真实进程的`sched_switch`、`sched_wakeup`
+和worker TID/CPU映射，自动回答拖尾worker被哪个线程或内核执行实体替换，而不修改GEMV、
+NUMA切片和同步协议。

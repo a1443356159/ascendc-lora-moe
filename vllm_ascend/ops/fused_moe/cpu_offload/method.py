@@ -222,45 +222,75 @@ class AscendCpuOffloadFusedMoEMethod(UnquantizedFusedMoEMethod):
             raise RuntimeError("CPU MoE expert placement was not initialized")
         restore_cpu_expert_parameters(layer)
         weight_dtype = torch.bfloat16
-        if self.config.fp32_weights_path is not None:
+        source_model_path: str | None = None
+        if (
+            self.config.fp32_weights_path is not None
+            or self.config.packed_weights_path is not None
+        ):
             model_config = layer.vllm_config.model_config
             source_model_path = getattr(model_config, "model", None)
             if not isinstance(source_model_path, str) or not source_model_path:
                 raise ValueError(
-                    "Persistent CPU expert FP32 weights require a local source "
+                    "Persistent CPU expert weights require a local source "
                     "model path in model_config.model"
                 )
-            w13_weight, w2_weight = load_fp32_expert_layer(
-                self.config.fp32_weights_path,
+        if self.config.packed_weights_path is not None:
+            assert source_model_path is not None
+            load_prepacked_weights = getattr(
+                self.backend, "load_prepacked_weights", None
+            )
+            if load_prepacked_weights is None:
+                raise RuntimeError(
+                    "Configured CPU MoE backend cannot load offline packed weights"
+                )
+            layer.w13_weight.data, layer.w2_weight.data = load_prepacked_weights(
+                self.config.packed_weights_path,
                 int(layer.layer_id),
-                expected_num_experts=self.placement.num_experts,
-                expected_hidden_size=self.moe.hidden_dim,
-                expected_intermediate_size=self.moe.intermediate_size_per_partition,
+                num_experts=self.placement.num_experts,
+                hidden_size=self.moe.hidden_dim,
+                intermediate_size=self.moe.intermediate_size_per_partition,
                 source_model_path=source_model_path,
             )
-            layer.w13_weight.data = w13_weight
-            layer.w2_weight.data = w2_weight
             weight_dtype = torch.float32
-        validate_cpu_expert_parameters(
-            layer=layer,
-            num_experts=self.placement.num_experts,
-            hidden_size=self.moe.hidden_dim,
-            intermediate_size=self.moe.intermediate_size_per_partition,
-            expected_dtype=weight_dtype,
-        )
-        layer.w13_weight.data, layer.w2_weight.data = self.backend.prepare_weights(
-            layer.w13_weight.data, layer.w2_weight.data
-        )
+        else:
+            if self.config.fp32_weights_path is not None:
+                assert source_model_path is not None
+                w13_weight, w2_weight = load_fp32_expert_layer(
+                    self.config.fp32_weights_path,
+                    int(layer.layer_id),
+                    expected_num_experts=self.placement.num_experts,
+                    expected_hidden_size=self.moe.hidden_dim,
+                    expected_intermediate_size=(
+                        self.moe.intermediate_size_per_partition
+                    ),
+                    source_model_path=source_model_path,
+                )
+                layer.w13_weight.data = w13_weight
+                layer.w2_weight.data = w2_weight
+                weight_dtype = torch.float32
+            validate_cpu_expert_parameters(
+                layer=layer,
+                num_experts=self.placement.num_experts,
+                hidden_size=self.moe.hidden_dim,
+                intermediate_size=self.moe.intermediate_size_per_partition,
+                expected_dtype=weight_dtype,
+            )
+            layer.w13_weight.data, layer.w2_weight.data = (
+                self.backend.prepare_weights(
+                    layer.w13_weight.data, layer.w2_weight.data
+                )
+            )
         logger.info_once(
             "CPU MoE offload enabled: backend=%s, resident_npu_experts=%d, "
             "num_experts=%d, top_k=%d, weight_device=cpu, weight_dtype=%s, "
-            "fp32_sidecar=%s, cpu_threads=%d, cpu_set=%s",
+            "fp32_sidecar=%s, packed_sidecar=%s, cpu_threads=%d, cpu_set=%s",
             self.config.backend,
             len(self.placement.npu_experts),
             self.placement.num_experts,
             self.moe.experts_per_token,
             weight_dtype,
             self.config.fp32_weights_path or "disabled",
+            self.config.packed_weights_path or "disabled",
             getattr(self.backend, "threads", self.config.threads),
             self.config.cpu_set or "process-affinity",
         )

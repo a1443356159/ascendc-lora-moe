@@ -23,6 +23,9 @@ from vllm_ascend.ops.fused_moe.cpu_offload.config import (
 from vllm_ascend.ops.fused_moe.cpu_offload.numa_backend import (
     PackedNumaCpuMoEBackend,
 )
+from vllm_ascend.ops.fused_moe.cpu_offload.packed_weights import (
+    load_packed_expert_layer,
+)
 
 
 class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
@@ -45,7 +48,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             name
             for name in (
                 "cpu_moe_pack_weights_numa_tp",
-                "cpu_moe_packed_forward_numa_tp_decode_hybrid_spin",
+                "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
             )
             if not hasattr(torch.ops._C_ascend, name)
         ]
@@ -84,6 +87,40 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         # doubles packed CPU expert storage in the experimental backend.
         return super().prepare_weights(w13_weight, w2_weight)
 
+    def load_prepacked_weights(
+        self,
+        sidecar_path: str,
+        layer_index: int,
+        *,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size: int,
+        source_model_path: str,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map both runtime layouts without running either packing kernel."""
+        owner_w13, owner_w2, self._tp_w13, self._tp_w2 = (
+            load_packed_expert_layer(
+                sidecar_path,
+                layer_index,
+                expected_num_experts=num_experts,
+                expected_hidden_size=hidden_size,
+                expected_intermediate_size=intermediate_size,
+                expected_numa_node_count=self.topology.node_count,
+                source_model_path=source_model_path,
+            )
+        )
+        cpu_ids = list(self.topology.cpu_ids)
+        node_offsets = list(self.topology.node_offsets)
+        executor_stats = (
+            torch.ops._C_ascend.cpu_moe_init_persistent_numa_executor(
+                owner_w13, cpu_ids, node_offsets
+            ).tolist()
+        )
+        self.executor_stats = tuple(int(value) for value in executor_stats)
+        if len(self.executor_stats) != 4:
+            raise RuntimeError("Persistent NUMA executor returned invalid stats")
+        return owner_w13, owner_w2
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -104,7 +141,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             raise RuntimeError("NUMA-TP weights were not prepared")
         collect_metrics = self.detailed_metrics.enabled
         output, timings_ns, worker_trace = (
-            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_hybrid_spin(
+            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace(
                 hidden_states.contiguous(),
                 topk_ids.contiguous(),
                 topk_weights.to(dtype=torch.float32).contiguous(),

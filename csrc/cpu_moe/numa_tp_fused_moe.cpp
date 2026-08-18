@@ -13,7 +13,13 @@
 #include <c10/util/BFloat16.h>
 #include <torch/library.h>
 
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -25,13 +31,62 @@ namespace vllm_ascend::cpu_moe {
 namespace {
 
 constexpr int kTimingCount = 13;
-constexpr int kWorkerTraceColumns = 12;
 constexpr int64_t kMaxDecodeSpinUs = 50000;
+
+enum WorkerTraceColumn : int {
+  kTraceNode = 0,
+  kTraceLocalRank,
+  kTraceCpuId,
+  kTraceWorkerStartNs,
+  kTraceNodeBarrierEnterNs,
+  kTraceNodeBarrierExitNs,
+  kTraceW2BeginNs,
+  kTraceW2EndNs,
+  kTraceNodeCompletionPublishNs,
+  kTraceReductionBeginNs,
+  kTraceReductionEndNs,
+  kTraceWorkerDoneNs,
+  kTraceOutputReadyReturnNs,
+  kTraceLinuxTid,
+  kTraceWorkerStartThreadCpuNs,
+  kTraceNodeBarrierEnterThreadCpuNs,
+  kTraceNodeBarrierExitThreadCpuNs,
+  kTraceW2BeginThreadCpuNs,
+  kTraceW2EndThreadCpuNs,
+  kTraceWorkerDoneThreadCpuNs,
+  kTraceWorkerStartVoluntaryContextSwitches,
+  kTraceWorkerStartInvoluntaryContextSwitches,
+  kTraceWorkerDoneVoluntaryContextSwitches,
+  kTraceWorkerDoneInvoluntaryContextSwitches,
+  kTraceDispatchNs,
+  kTraceWasParkedAtDispatch,
+  kWorkerTraceColumns,
+};
 
 int64_t NowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+int64_t ThreadCpuNowNs() {
+  timespec value{};
+  TORCH_CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0,
+              "Unable to read persistent worker thread CPU time");
+  return static_cast<int64_t>(value.tv_sec) * 1'000'000'000LL +
+         static_cast<int64_t>(value.tv_nsec);
+}
+
+std::pair<int64_t, int64_t> ThreadContextSwitches() {
+  rusage usage{};
+  TORCH_CHECK(getrusage(RUSAGE_THREAD, &usage) == 0,
+              "Unable to read persistent worker context-switch counters");
+  return {static_cast<int64_t>(usage.ru_nvcsw),
+          static_cast<int64_t>(usage.ru_nivcsw)};
+}
+
+int64_t CurrentThreadId() {
+  return static_cast<int64_t>(syscall(SYS_gettid));
 }
 
 void CheckCpuContiguous(const at::Tensor& tensor, const char* name) {
@@ -211,7 +266,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       collect_metrics ? topology.ThreadCount() : 0, 0);
   std::vector<int64_t> w2_worker_ns(
       collect_metrics ? topology.ThreadCount() : 0, 0);
-  TeamBarrier global_barrier;
+  auto node_w2_completed = std::make_unique<std::atomic<int>[]>(nodes);
+  for (int node = 0; node < nodes; ++node) {
+    node_w2_completed[node].store(0, std::memory_order_relaxed);
+  }
+  std::atomic<int> completed_nodes{0};
   const int active_worker_count = active_thread_offsets.back();
   at::Tensor worker_trace = collect_worker_trace
                                 ? at::full(
@@ -230,7 +289,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
   const float* routing_weights = topk_weights.data_ptr<float>();
 
   const int64_t experts_started = NowNs();
-  executor.Run(active_threads, [&](int thread) {
+  executor.RunUntilOutputReady(active_threads, [&, nodes](int thread) {
     const int node = topology.thread_nodes[thread];
     const int local_rank = topology.thread_local_ranks[thread];
     const int node_threads = active_threads[node];
@@ -241,10 +300,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
                   static_cast<std::size_t>(active_rank) * kWorkerTraceColumns
             : nullptr;
     if (collect_worker_trace) {
-      trace_row[0] = node;
-      trace_row[1] = local_rank;
-      trace_row[2] = topology.cpu_ids[thread];
-      trace_row[3] = NowNs();
+      trace_row[kTraceNode] = node;
+      trace_row[kTraceLocalRank] = local_rank;
+      trace_row[kTraceCpuId] = topology.cpu_ids[thread];
+      trace_row[kTraceDispatchNs] = executor.WorkerDispatchTimeNs(thread);
+      trace_row[kTraceWasParkedAtDispatch] =
+          executor.WorkerWasParkedAtDispatch(thread) ? 1 : 0;
+      trace_row[kTraceWorkerStartNs] = NowNs();
+      trace_row[kTraceLinuxTid] = CurrentThreadId();
+      trace_row[kTraceWorkerStartThreadCpuNs] = ThreadCpuNowNs();
+      const auto [voluntary_switches, involuntary_switches] =
+          ThreadContextSwitches();
+      trace_row[kTraceWorkerStartVoluntaryContextSwitches] =
+          voluntary_switches;
+      trace_row[kTraceWorkerStartInvoluntaryContextSwitches] =
+          involuntary_switches;
     }
     const auto [intermediate_begin, intermediate_end] =
         StaticOutputRange(local_intermediate, local_rank, node_threads);
@@ -297,12 +367,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
     // W2 reads the full node-local intermediate shard.  This is the only
     // dependency barrier required inside a node.
     if (collect_worker_trace) {
-      trace_row[4] = NowNs();
+      trace_row[kTraceNodeBarrierEnterNs] = NowNs();
+      trace_row[kTraceNodeBarrierEnterThreadCpuNs] = ThreadCpuNowNs();
     }
     node_barriers[node].Wait(node_threads);
     if (collect_worker_trace) {
-      trace_row[5] = NowNs();
-      trace_row[6] = NowNs();
+      trace_row[kTraceNodeBarrierExitNs] = NowNs();
+      trace_row[kTraceNodeBarrierExitThreadCpuNs] = ThreadCpuNowNs();
+      trace_row[kTraceW2BeginNs] = NowNs();
+      trace_row[kTraceW2BeginThreadCpuNs] = ThreadCpuNowNs();
     }
     const int64_t w2_started = collect_metrics ? NowNs() : 0;
     for (int slot = 0; slot < topk; ++slot) {
@@ -321,19 +394,38 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       w2_worker_ns[thread] = NowNs() - w2_started;
     }
 
-    // Cross-NUMA synchronization is deliberately coarse: all partial outputs
-    // are published once, then one worker performs a contiguous final write.
+    // Publishing completion is one-way. Early workers never wait for a
+    // cross-NUMA generation to be released: the last W2 worker in each node
+    // publishes node completion, and the last node performs the reduction.
+    // The executor may return when that worker reports output-ready even if
+    // already-finished workers have not yet left their callbacks.
     if (collect_worker_trace) {
-      trace_row[7] = NowNs();
+      trace_row[kTraceW2EndNs] = NowNs();
+      trace_row[kTraceW2EndThreadCpuNs] = ThreadCpuNowNs();
+      trace_row[kTraceWorkerDoneNs] = trace_row[kTraceW2EndNs];
+      trace_row[kTraceWorkerDoneThreadCpuNs] =
+          trace_row[kTraceW2EndThreadCpuNs];
+      const auto [voluntary_switches, involuntary_switches] =
+          ThreadContextSwitches();
+      trace_row[kTraceWorkerDoneVoluntaryContextSwitches] =
+          voluntary_switches;
+      trace_row[kTraceWorkerDoneInvoluntaryContextSwitches] =
+          involuntary_switches;
     }
-    global_barrier.Wait(active_worker_count);
+    const int node_arrivals =
+        node_w2_completed[node].fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (node_arrivals != node_threads) {
+      return false;
+    }
     if (collect_worker_trace) {
-      trace_row[8] = NowNs();
+      trace_row[kTraceNodeCompletionPublishNs] = NowNs();
     }
-    if (active_rank == 0) {
+    const int node_arrival =
+        completed_nodes.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (node_arrival == nodes) {
       const int64_t reduction_started = NowNs();
       if (collect_worker_trace) {
-        trace_row[9] = reduction_started;
+        trace_row[kTraceReductionBeginNs] = reduction_started;
       }
       for (int column = 0; column < hidden; ++column) {
         float sum = 0.0F;
@@ -354,14 +446,33 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       }
       reduction_ns = NowNs() - reduction_started;
       if (collect_worker_trace) {
-        trace_row[10] = reduction_started + reduction_ns;
+        trace_row[kTraceReductionEndNs] = reduction_started + reduction_ns;
+        trace_row[kTraceWorkerDoneNs] = trace_row[kTraceReductionEndNs];
+        trace_row[kTraceWorkerDoneThreadCpuNs] = ThreadCpuNowNs();
+        const auto [voluntary_switches, involuntary_switches] =
+            ThreadContextSwitches();
+        trace_row[kTraceWorkerDoneVoluntaryContextSwitches] =
+            voluntary_switches;
+        trace_row[kTraceWorkerDoneInvoluntaryContextSwitches] =
+            involuntary_switches;
+      }
+      return true;
+    }
+    return false;
+  }, decode_spin_us, collect_worker_trace);
+  const int64_t output_ready_return_ns = NowNs();
+  if (collect_worker_trace) {
+    for (int worker = 0; worker < active_worker_count; ++worker) {
+      int64_t* trace_row =
+          worker_trace_ptr +
+          static_cast<std::size_t>(worker) * kWorkerTraceColumns;
+      if (trace_row[kTraceReductionEndNs] >= 0) {
+        trace_row[kTraceOutputReadyReturnNs] = output_ready_return_ns;
+        break;
       }
     }
-    if (collect_worker_trace) {
-      trace_row[11] = NowNs();
-    }
-  }, decode_spin_us);
-  const int64_t executor_ns = NowNs() - experts_started;
+  }
+  const int64_t executor_ns = output_ready_return_ns - experts_started;
 
   std::vector<int64_t> timings(kTimingCount, 0);
   if (collect_metrics) {
@@ -399,7 +510,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def(
-      "cpu_moe_packed_forward_numa_tp_decode_hybrid_spin(Tensor "
+      "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace(Tensor "
       "hidden_states, "
       "Tensor topk_ids, Tensor topk_weights, Tensor packed_w13, "
       "Tensor packed_w2, int[] cpu_ids, int[] node_offsets, "
@@ -409,6 +520,6 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
-  ops.impl("cpu_moe_packed_forward_numa_tp_decode_hybrid_spin",
+  ops.impl("cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
            &vllm_ascend::cpu_moe::PackedNumaTpDecodeFusedMoE);
 }

@@ -111,6 +111,47 @@ per-active-expert FP32 conversion remain unchanged. A configured sidecar never
 falls back silently when its model fingerprint, dtype, shape, or layer files do
 not match.
 
+### Offline-packed `packed_numa_tp` weights
+
+The FP32 sidecar still requires two full runtime packing passes: owner-EP for
+Prefill and intermediate-sharded NUMA-TP for Decode. Prepare both layouts once
+when repeated engine startup matters. Use the same CPU set and runtime thread
+count that will be used by vLLM:
+
+```bash
+python tools/convert_cpu_moe_experts_packed.py \
+  --model "${CPU_MOE_MODEL}" \
+  --fp32-sidecar \
+    /workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-fp32 \
+  --output \
+    /workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-packed-n7 \
+  --cpu-set 0-143,168-191 \
+  --runtime-threads 24 \
+  --threads 24 \
+  --dry-run
+```
+
+Remove `--dry-run` to write the files. The converter prints progress for each
+layer and phase; `--resume` validates finished files before continuing. The
+artifact contains both packed copies and is therefore about twice the FP32
+sidecar size. It is compatible with another CPU set only when the resolved
+NUMA node count is unchanged.
+
+At runtime, select the packed artifact instead of the row-major FP32 sidecar:
+
+```bash
+unset VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH
+export VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH=\
+/workspace/lyt/models/Qwen3-VL-30B-A3B-Instruct-cpu-experts-packed-n7
+```
+
+Only `packed_numa_tp` accepts this variable. Each layer maps its four validated
+safetensors tensors directly and skips both online packing operators. The
+source checkpoint fingerprint, model dimensions, dtype, kernel layout version,
+and runtime NUMA node count must all match. This first version does not bypass
+the original vLLM checkpoint loader; it removes post-load packing, not all
+model-loading I/O.
+
 If the model is not present yet, download it from ModelScope with the workspace
 helper. It uses a separate Python environment under `/workspace/lyt/.venvs`, so
 it does not change the vLLM environment:
@@ -500,16 +541,21 @@ files in every `run-XX` directory:
 
 ```text
 cpu_worker_trace.json          # open in Perfetto or chrome://tracing
-cpu_worker_trace_summary.json  # machine-readable per-NUMA percentiles
-cpu_worker_trace_summary.md    # compact NUMA/barrier/bandwidth table
+cpu_worker_trace_summary.json  # per-NUMA/TID scheduler percentiles
+cpu_worker_trace_summary.md    # NUMA, bandwidth and off-CPU diagnosis
 ```
 
-Each persistent worker records only fixed phase boundaries: W13+SiLU, the
-node-local dependency barrier, W2, the global barrier, and final reduction.
-No per-microkernel event, logging, lock, or Python callback is used inside the
-worker loop. The reported effective GB/s is based on logical FP32 weight bytes,
-not a hardware DDR counter. See `docs/cpu-moe-worker-timeline-profile.md` for
-the exact command and interpretation.
+Each persistent worker records fixed phase boundaries for W13+SiLU, the
+node-local dependency barrier, W2, node completion and final reduction. In
+trace mode it also records Linux TID, per-worker generation dispatch time,
+parked state, per-thread CPU time at the phase boundaries, and whole-layer
+voluntary/involuntary context-switch deltas. The summary reports dispatch to
+callback delay and `wall - thread CPU` off-CPU estimates by NUMA and worker
+TID. No per-microkernel event, logging, lock, or Python callback is used inside
+the worker loop. The reported effective GB/s is based on logical FP32 weight
+bytes, not a hardware DDR counter. See
+`docs/cpu-moe-worker-timeline-profile.md` for the exact command and
+interpretation.
 
 For `packed_neon`, W13/activation/W2 timings partition the parallel expert wall
 time in proportion to accumulated per-expert task time. For phased

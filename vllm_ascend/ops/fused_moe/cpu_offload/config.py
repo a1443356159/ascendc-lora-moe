@@ -48,6 +48,7 @@ class CpuMoEOffloadConfig:
     profile_detailed: bool = False
     worker_trace: bool = False
     fp32_weights_path: str | None = None
+    packed_weights_path: str | None = None
     threads: int = 0
     decode_threads_per_numa: int = 4
     decode_spin_us: int = DEFAULT_DECODE_SPIN_US
@@ -69,6 +70,9 @@ class CpuMoEOffloadConfig:
             worker_trace=envs.VLLM_ASCEND_CPU_MOE_WORKER_TRACE,
             fp32_weights_path=envs.VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH.strip()
             or None,
+            packed_weights_path=(
+                envs.VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH.strip() or None
+            ),
             threads=envs.VLLM_ASCEND_CPU_MOE_THREADS,
             decode_threads_per_numa=(
                 envs.VLLM_ASCEND_CPU_MOE_DECODE_THREADS_PER_NUMA
@@ -96,6 +100,23 @@ class CpuMoEOffloadConfig:
                     "CPU MoE FP32 weights path must be an existing sidecar "
                     f"directory, got {path}"
                 )
+        if self.packed_weights_path is not None:
+            path = Path(self.packed_weights_path).expanduser()
+            if not path.is_dir():
+                raise ValueError(
+                    "CPU MoE packed weights path must be an existing sidecar "
+                    f"directory, got {path}"
+                )
+            if self.backend != PACKED_NUMA_TP_BACKEND:
+                raise ValueError(
+                    "Offline packed CPU MoE weights require "
+                    "backend='packed_numa_tp'"
+                )
+            if self.fp32_weights_path is not None:
+                raise ValueError(
+                    "Set only one of VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH "
+                    "and VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH"
+                )
         if self.threads < 0 or self.threads > 256:
             raise ValueError(
                 f"CPU MoE threads must be in [0,256], got {self.threads}"
@@ -119,10 +140,12 @@ class CpuMoEOffloadConfig:
             self.backend
             in (PACKED_NEON_BACKEND, PACKED_NUMA_BACKEND, PACKED_NUMA_TP_BACKEND)
             and self.fp32_weights_path is None
+            and self.packed_weights_path is None
         ):
             raise ValueError(
                 f"CPU MoE backend={self.backend!r} requires "
-                "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH"
+                "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH or a supported "
+                "offline packed sidecar"
             )
         if (
             self.backend in (PACKED_NUMA_BACKEND, PACKED_NUMA_TP_BACKEND)

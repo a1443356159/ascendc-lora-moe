@@ -38,6 +38,7 @@ CPU_MOE_ENV_NAMES = (
     "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
     "VLLM_ASCEND_CPU_MOE_WORKER_TRACE",
     "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH",
+    "VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH",
 )
 
 
@@ -269,6 +270,48 @@ def test_enabled_config_accepts_numa_tp_backend_with_explicit_cpu_set(
 
     assert config.backend == "packed_numa_tp"
     assert config.cpu_set == "0-23,48-71"
+
+
+def test_enabled_config_accepts_offline_packed_numa_tp_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    _clear_cpu_moe_env(monkeypatch)
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_OFFLOAD", "1")
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_BACKEND", "packed_numa_tp")
+    monkeypatch.setenv(
+        "VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH", str(tmp_path)
+    )
+    monkeypatch.setenv("VLLM_ASCEND_CPU_MOE_CPUSET", "0-23,48-71")
+
+    config = CpuMoEOffloadConfig.from_env()
+
+    assert config.packed_weights_path == str(tmp_path)
+    assert config.fp32_weights_path is None
+
+
+def test_offline_packed_sidecar_rejects_other_backends(tmp_path):
+    config = CpuMoEOffloadConfig(
+        enabled=True,
+        backend="packed_numa",
+        packed_weights_path=str(tmp_path),
+        cpu_set="0-3",
+    )
+
+    with pytest.raises(ValueError, match="require backend='packed_numa_tp'"):
+        config.validate_mvp()
+
+
+def test_offline_packed_sidecar_rejects_ambiguous_fp32_path(tmp_path):
+    config = CpuMoEOffloadConfig(
+        enabled=True,
+        backend="packed_numa_tp",
+        fp32_weights_path=str(tmp_path),
+        packed_weights_path=str(tmp_path),
+        cpu_set="0-3",
+    )
+
+    with pytest.raises(ValueError, match="Set only one"):
+        config.validate_mvp()
 
 
 def test_numa_backend_requires_explicit_cpu_set(tmp_path):

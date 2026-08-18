@@ -179,7 +179,10 @@ def test_backend_metrics_records_and_resets_worker_trace():
     metrics.bind_layer(
         type("Layer", (), {"layer_name": "model.layers.3.mlp", "layer_id": 3})()
     )
-    row = [0, 0, 48, 100, 200, 210, 211, 300, 320, 321, 330, 331]
+    row = [
+        0, 0, 48, 100, 200, 210, 211, 300, 320, 321, 330, 331, 332,
+        1234, 10, 80, 85, 86, 160, 170, 4, 2, 6, 3, 90, 1,
+    ]
 
     metrics.record_worker_trace(
         tokens=1,

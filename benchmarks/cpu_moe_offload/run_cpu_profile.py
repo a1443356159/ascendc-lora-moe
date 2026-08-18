@@ -100,8 +100,9 @@ def parse_args() -> argparse.Namespace:
         "--cpu-worker-trace",
         action="store_true",
         help=(
-            "Collect fixed-size per-worker timelines for packed_numa_tp "
-            "M=1 Decode and write Perfetto/Chrome trace output."
+            "Collect fixed-size per-worker timelines, Linux TIDs, thread "
+            "CPU time and context-switch deltas for packed_numa_tp M=1 "
+            "Decode, then write Perfetto/Chrome and Markdown reports."
         ),
     )
     parser.add_argument(
@@ -202,6 +203,7 @@ def print_plan(args: argparse.Namespace) -> None:
                 "routing_histogram": False,
                 "detailed_backend_timing": True,
                 "worker_trace": args.cpu_worker_trace,
+                "worker_scheduler_attribution": args.cpu_worker_trace,
                 "max_num_batched_tokens": args.max_num_batched_tokens,
             },
             indent=2,
@@ -265,6 +267,7 @@ def environment_snapshot(args: argparse.Namespace) -> dict[str, Any]:
         "VLLM_ASCEND_CPU_MOE_PROFILE_DETAILED",
         "VLLM_ASCEND_CPU_MOE_WORKER_TRACE",
         "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH",
+        "VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH",
         "VLLM_ASCEND_MOE_ROUTING_STATS",
     )
     return {

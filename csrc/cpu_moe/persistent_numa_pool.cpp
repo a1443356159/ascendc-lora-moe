@@ -23,15 +23,14 @@ constexpr int kSpinClockCheckIterations = 256;
 }  // namespace
 
 struct PersistentNumaExecutor::RunContext {
-  explicit RunContext(const std::function<void(int)>& task,
-                      int expected_workers)
-      : worker_task(task), remaining(expected_workers) {}
+  explicit RunContext(std::function<bool(int)> task, int expected_workers)
+      : worker_task(std::move(task)), remaining(expected_workers) {}
 
-  const std::function<void(int)>& worker_task;
+  std::function<bool(int)> worker_task;
   int remaining;
+  bool output_ready = false;
   std::mutex completion_mutex;
   std::condition_variable completion_cv;
-  std::mutex exception_mutex;
   std::exception_ptr first_exception;
 };
 
@@ -42,6 +41,8 @@ struct alignas(64) PersistentNumaExecutor::WorkerState {
   std::atomic<RunContext*> context{nullptr};
   std::atomic<uint64_t> generation{0};
   std::atomic<int64_t> spin_timeout_us{0};
+  std::atomic<int64_t> dispatch_ns{-1};
+  std::atomic<bool> was_parked_at_dispatch{false};
   std::atomic<bool> parked{false};
   std::atomic<bool> stop{false};
 };
@@ -67,6 +68,12 @@ inline void CpuRelax() {
 #else
   std::this_thread::yield();
 #endif
+}
+
+int64_t SteadyNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 }  // namespace
@@ -196,18 +203,24 @@ void PersistentNumaExecutor::WorkerLoop(int worker_index,
     observed_generation = generation;
     RunContext* context = state->context.load(std::memory_order_acquire);
 
+    bool output_ready = false;
+    std::exception_ptr worker_exception;
     try {
-      context->worker_task(worker_index);
+      output_ready = context->worker_task(worker_index);
     } catch (...) {
-      std::lock_guard<std::mutex> lock(context->exception_mutex);
-      if (context->first_exception == nullptr) {
-        context->first_exception = std::current_exception();
-      }
+      worker_exception = std::current_exception();
     }
     {
       std::lock_guard<std::mutex> lock(context->completion_mutex);
+      if (worker_exception != nullptr && context->first_exception == nullptr) {
+        context->first_exception = worker_exception;
+      }
+      if (output_ready) {
+        context->output_ready = true;
+      }
       --context->remaining;
-      if (context->remaining == 0) {
+      if (output_ready || worker_exception != nullptr ||
+          context->remaining == 0) {
         context->completion_cv.notify_one();
       }
     }
@@ -217,6 +230,53 @@ void PersistentNumaExecutor::WorkerLoop(int worker_index,
 void PersistentNumaExecutor::Run(
     const std::vector<int>& active_threads_per_node,
     const std::function<void(int)>& worker_task, int64_t spin_timeout_us) {
+  RunImpl(
+      active_threads_per_node,
+      [worker_task](int worker_index) {
+        worker_task(worker_index);
+        return false;
+      },
+      spin_timeout_us, false, false);
+}
+
+void PersistentNumaExecutor::RunUntilOutputReady(
+    const std::vector<int>& active_threads_per_node,
+    const std::function<bool(int)>& worker_task, int64_t spin_timeout_us,
+    bool collect_dispatch_trace) {
+  RunImpl(active_threads_per_node, worker_task, spin_timeout_us, true,
+          collect_dispatch_trace);
+}
+
+int64_t PersistentNumaExecutor::WorkerDispatchTimeNs(int worker_index) const {
+  if (worker_index < 0 || worker_index >= topology_.ThreadCount()) {
+    throw std::out_of_range("Persistent NUMA worker index is out of range");
+  }
+  return workers_[worker_index]->dispatch_ns.load(std::memory_order_relaxed);
+}
+
+bool PersistentNumaExecutor::WorkerWasParkedAtDispatch(
+    int worker_index) const {
+  if (worker_index < 0 || worker_index >= topology_.ThreadCount()) {
+    throw std::out_of_range("Persistent NUMA worker index is out of range");
+  }
+  return workers_[worker_index]->was_parked_at_dispatch.load(
+      std::memory_order_relaxed);
+}
+
+void PersistentNumaExecutor::WaitForDrain(
+    const std::shared_ptr<RunContext>& context) {
+  if (context == nullptr) {
+    return;
+  }
+  std::unique_lock<std::mutex> lock(context->completion_mutex);
+  context->completion_cv.wait(lock,
+                              [&context] { return context->remaining == 0; });
+}
+
+void PersistentNumaExecutor::RunImpl(
+    const std::vector<int>& active_threads_per_node,
+    std::function<bool(int)> worker_task, int64_t spin_timeout_us,
+    bool return_when_output_ready, bool collect_dispatch_trace) {
   if (active_threads_per_node.size() !=
       static_cast<std::size_t>(topology_.NodeCount())) {
     throw std::invalid_argument(
@@ -243,12 +303,32 @@ void PersistentNumaExecutor::Run(
   }
 
   std::lock_guard<std::mutex> serialized(sync_->run_mutex);
-  RunContext context(worker_task, static_cast<int>(active_workers.size()));
+  // A prior output-ready submission may have returned while workers which had
+  // already published their useful work were still leaving the callback. The
+  // NPU work between MoE layers normally hides this drain; never overwrite a
+  // worker's context until it is complete.
+  WaitForDrain(inflight_context_);
+  inflight_context_.reset();
+
+  auto context = std::make_shared<RunContext>(
+      std::move(worker_task), static_cast<int>(active_workers.size()));
+  inflight_context_ = context;
   for (const int worker_index : active_workers) {
     WorkerState* state = workers_[worker_index].get();
-    state->context.store(&context, std::memory_order_relaxed);
+    state->context.store(context.get(), std::memory_order_relaxed);
     state->spin_timeout_us.store(spin_timeout_us, std::memory_order_relaxed);
+    const bool was_parked = state->parked.load(std::memory_order_acquire);
+    if (collect_dispatch_trace) {
+      state->was_parked_at_dispatch.store(was_parked,
+                                          std::memory_order_relaxed);
+      state->dispatch_ns.store(SteadyNowNs(), std::memory_order_relaxed);
+    }
     state->generation.fetch_add(1, std::memory_order_release);
+    // Re-read parked after publishing generation. A worker may transition
+    // from spinning to its condition-variable wait between the trace-only
+    // snapshot above and generation publication. The post-publication load is
+    // required by the no-lost-wakeup protocol: either we observe parked=true
+    // and notify, or the wait predicate observes the new generation.
     if (state->parked.load(std::memory_order_acquire)) {
       // Lock only on the cold parked path. This pairs publication with the
       // condition-variable wait and prevents a notify between its predicate
@@ -257,14 +337,34 @@ void PersistentNumaExecutor::Run(
       state->cv.notify_one();
     }
   }
+  std::exception_ptr first_exception;
+  bool output_ready = false;
   {
-    std::unique_lock<std::mutex> lock(context.completion_mutex);
-    context.completion_cv.wait(
-        lock, [&context] { return context.remaining == 0; });
+    std::unique_lock<std::mutex> lock(context->completion_mutex);
+    context->completion_cv.wait(lock, [&context, return_when_output_ready] {
+      return context->first_exception != nullptr ||
+             context->remaining == 0 ||
+             (return_when_output_ready && context->output_ready);
+    });
+    first_exception = context->first_exception;
+    output_ready = context->output_ready;
   }
   submission_count_.fetch_add(1, std::memory_order_relaxed);
-  if (context.first_exception != nullptr) {
-    std::rethrow_exception(context.first_exception);
+  if (first_exception != nullptr) {
+    // Exception paths cannot assume that the callback's captured state is no
+    // longer in use. Preserve the original synchronous lifetime guarantee.
+    WaitForDrain(context);
+    inflight_context_.reset();
+    std::rethrow_exception(first_exception);
+  }
+  if (return_when_output_ready && !output_ready) {
+    WaitForDrain(context);
+    inflight_context_.reset();
+    throw std::runtime_error(
+        "Persistent NUMA submission drained without publishing output");
+  }
+  if (!return_when_output_ready) {
+    inflight_context_.reset();
   }
 }
 

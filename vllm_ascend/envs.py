@@ -198,6 +198,13 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH": lambda: os.getenv(
         "VLLM_ASCEND_CPU_MOE_FP32_WEIGHTS_PATH", ""
     ),
+    # Local directory containing offline-packed owner-EP and NUMA-TP FP32
+    # routed-expert weights. Valid only with packed_numa_tp. Empty keeps the
+    # existing online packing path. Default: empty. Non-sensitive and read
+    # once while CPU MoE weights are finalized.
+    "VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH": lambda: os.getenv(
+        "VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH", ""
+    ),
 }
 
 # end-env-vars-definition
