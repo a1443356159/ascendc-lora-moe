@@ -12,7 +12,7 @@ import os
 import re
 import shutil
 import time
-from bisect import bisect_right
+from bisect import bisect_left
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +23,7 @@ TRACEFS_CANDIDATES = (
     Path("/sys/kernel/tracing"),
     Path("/sys/kernel/debug/tracing"),
 )
+WORKER_COMM_PREFIX = "vmoe_c"
 _TRACE_LINE = re.compile(
     r"^\s*(?P<comm>.+)-(?P<pid>\d+)\s+"
     r"(?:\(\s*(?P<tgid>\d+|-+)\)\s+)?"
@@ -76,6 +77,16 @@ def parse_cpu_list(value: str) -> list[int]:
     if not cpus:
         raise ValueError("CPU list must not be empty")
     return sorted(cpus)
+
+
+def worker_comm(cpu: int) -> str:
+    """Return the kernel ``comm`` assigned to a CPU MoE worker."""
+    if cpu < 0:
+        raise ValueError("worker CPU must be non-negative")
+    name = f"{WORKER_COMM_PREFIX}{cpu}"
+    if len(name.encode("ascii")) >= 16:
+        raise ValueError(f"worker name exceeds Linux comm capacity: {name}")
+    return name
 
 
 def _cpu_node(cpu: int, sysfs_cpu_root: Path) -> int:
@@ -212,6 +223,7 @@ class TracefsSchedulerCapture:
         )
         self.started_ns: int | None = None
         self.stopped_ns: int | None = None
+        self.wakeup_filter: str | None = None
         self._active = False
 
     @staticmethod
@@ -255,10 +267,13 @@ class TracefsSchedulerCapture:
                 )
             trace_clock.write_text("mono", encoding="ascii")
             self._write("events/sched/sched_switch/enable", "1")
+            self.wakeup_filter = " || ".join(
+                f'comm == "{worker_comm(cpu)}"' for cpu in self.cpus
+            )
+            self._write(
+                "events/sched/sched_wakeup/filter", self.wakeup_filter
+            )
             self._write("events/sched/sched_wakeup/enable", "1")
-            wakeup_new = self.instance / "events/sched/sched_wakeup_new/enable"
-            if wakeup_new.exists():
-                wakeup_new.write_text("1", encoding="ascii")
             self._write("trace", "\n")
             self.started_ns = time.monotonic_ns()
             self._write("tracing_on", "1")
@@ -270,19 +285,34 @@ class TracefsSchedulerCapture:
     def stop(self) -> dict[str, Any]:
         if not self._active:
             raise RuntimeError("scheduler trace capture is not active")
+        stop_started_ns = time.perf_counter_ns()
         self._write("tracing_on", "0")
         self.stopped_ns = time.monotonic_ns()
+        disabled_ns = time.perf_counter_ns()
         try:
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
             with (self.instance / "trace").open("rb") as source:
                 with self.output_path.open("wb") as destination:
                     shutil.copyfileobj(source, destination)
+            exported_ns = time.perf_counter_ns()
             return {
                 "tracefs_root": str(self.tracefs_root),
                 "cpus": self.cpus,
                 "buffer_size_kb_per_cpu": self.buffer_size_kb,
+                "wakeup_filter": self.wakeup_filter,
                 "started_monotonic_ns": self.started_ns,
                 "stopped_monotonic_ns": self.stopped_ns,
+                "capture_seconds": (
+                    (self.stopped_ns - self.started_ns) / 1_000_000_000
+                    if self.started_ns is not None
+                    else None
+                ),
+                "disable_seconds": (disabled_ns - stop_started_ns)
+                / 1_000_000_000,
+                "export_seconds": (exported_ns - disabled_ns)
+                / 1_000_000_000,
+                "stop_seconds": (exported_ns - stop_started_ns)
+                / 1_000_000_000,
                 "raw_trace": str(self.output_path),
                 "raw_trace_bytes": self.output_path.stat().st_size,
             }
@@ -341,7 +371,12 @@ def _worker_barrier_intervals(
                         "node": int(row[index["node"]]),
                         "local_rank": int(row[index["local_rank"]]),
                         "cpu": int(row[index["cpu_id"]]),
-                        "worker_tid": int(row[index["linux_tid"]]),
+                        "worker_comm": worker_comm(
+                            int(row[index["cpu_id"]])
+                        ),
+                        "container_worker_tid": int(
+                            row[index["linux_tid"]]
+                        ),
                         "start_ns": start_ns,
                         "end_ns": end_ns,
                         "wall_ms": wall_ms,
@@ -352,6 +387,68 @@ def _worker_barrier_intervals(
     return intervals
 
 
+def _resolve_worker_tid_mappings(
+    intervals: Iterable[dict[str, Any]],
+    events: Iterable[SchedulerEvent],
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    """Resolve stable worker names to tracefs (host namespace) TIDs."""
+    identities = {
+        (row["worker_comm"], row["cpu"], row["container_worker_tid"])
+        for row in intervals
+    }
+    expected = {(comm, cpu) for comm, cpu, _ in identities}
+    candidates: dict[tuple[str, int], set[int]] = defaultdict(set)
+    for event in events:
+        if event.kind == "sched_switch":
+            previous = (str(event.fields["prev_comm"]), event.cpu)
+            following = (str(event.fields["next_comm"]), event.cpu)
+            if previous in expected:
+                candidates[previous].add(int(event.fields["prev_pid"]))
+            if following in expected:
+                candidates[following].add(int(event.fields["next_pid"]))
+        else:
+            target = (
+                str(event.fields["comm"]),
+                int(event.fields["target_cpu"]),
+            )
+            if target in expected:
+                candidates[target].add(int(event.fields["pid"]))
+
+    resolved: dict[str, int] = {}
+    rows: list[dict[str, Any]] = []
+    for comm, cpu, container_tid in sorted(
+        identities, key=lambda item: (item[1], item[0], item[2])
+    ):
+        host_tids = sorted(candidates.get((comm, cpu), set()))
+        status = (
+            "resolved"
+            if len(host_tids) == 1
+            else ("not_observed" if not host_tids else "ambiguous")
+        )
+        if len(host_tids) == 1:
+            resolved[comm] = host_tids[0]
+        rows.append(
+            {
+                "comm": comm,
+                "cpu": cpu,
+                "container_tid": container_tid,
+                "host_tid": host_tids[0] if len(host_tids) == 1 else None,
+                "host_tid_candidates": host_tids,
+                "status": status,
+            }
+        )
+    return resolved, rows
+
+
+def _state_category(previous_state: str) -> str:
+    state = previous_state.rstrip("+")
+    if state == "R":
+        return "runnable_preempted"
+    if state in {"S", "D", "I"}:
+        return "sleeping_or_blocked"
+    return "other"
+
+
 def build_scheduler_attribution(
     backend_metrics: dict[str, Any], events: Iterable[SchedulerEvent]
 ) -> dict[str, Any]:
@@ -359,65 +456,147 @@ def build_scheduler_attribution(
     intervals = _worker_barrier_intervals(backend_metrics)
     switches_by_cpu: dict[int, list[SchedulerEvent]] = defaultdict(list)
     wakeups_by_tid: dict[int, list[int]] = defaultdict(list)
+    event_list: list[SchedulerEvent] = []
     parsed_events = 0
     for event in events:
+        event_list.append(event)
         parsed_events += 1
         if event.kind == "sched_switch":
             switches_by_cpu[event.cpu].append(event)
-        else:
-            wakeups_by_tid[int(event.fields["pid"])].append(event.timestamp_ns)
     for cpu_events in switches_by_cpu.values():
         cpu_events.sort(key=lambda event: event.timestamp_ns)
     switch_timestamps = {
         cpu: [event.timestamp_ns for event in cpu_events]
         for cpu, cpu_events in switches_by_cpu.items()
     }
+    host_tids, mapping_rows = _resolve_worker_tid_mappings(
+        intervals, event_list
+    )
+    for event in event_list:
+        if event.kind != "sched_switch":
+            wakeups_by_tid[int(event.fields["pid"])].append(
+                event.timestamp_ns
+            )
+    for timestamps in wakeups_by_tid.values():
+        timestamps.sort()
 
     competitor_totals_ms: dict[tuple[int, str], float] = defaultdict(float)
+    scheduling_periods: list[dict[str, Any]] = []
     attributed: list[dict[str, Any]] = []
     for interval in intervals:
+        host_tid = host_tids.get(interval["worker_comm"])
         replacements: dict[tuple[int, str], float] = defaultdict(float)
         cpu_events = switches_by_cpu.get(interval["cpu"], [])
         timestamps = switch_timestamps.get(interval["cpu"], [])
-        position = max(0, bisect_right(timestamps, interval["start_ns"]) - 1)
+        position = bisect_left(timestamps, interval["start_ns"])
+        current_pid = host_tid
+        current_comm = interval["worker_comm"]
+        cursor_ns = interval["start_ns"]
+        off_cpu_started_ns: int | None = None
+        off_cpu_state: str | None = None
         while position < len(cpu_events):
             event = cpu_events[position]
-            segment_start = event.timestamp_ns
-            if segment_start >= interval["end_ns"]:
+            if event.timestamp_ns >= interval["end_ns"]:
                 break
-            segment_end = (
-                cpu_events[position + 1].timestamp_ns
-                if position + 1 < len(cpu_events)
-                else interval["end_ns"]
-            )
-            overlap_start = max(interval["start_ns"], segment_start)
-            overlap_end = min(interval["end_ns"], segment_end)
-            if overlap_end <= overlap_start:
-                position += 1
-                continue
+            if (
+                host_tid is not None
+                and current_pid is not None
+                and current_pid != host_tid
+                and event.timestamp_ns > cursor_ns
+            ):
+                duration_ms = (event.timestamp_ns - cursor_ns) / 1_000_000
+                replacements[(current_pid, current_comm)] += duration_ms
+                competitor_totals_ms[(current_pid, current_comm)] += (
+                    duration_ms
+                )
+
+            previous_pid = int(event.fields["prev_pid"])
             next_pid = int(event.fields["next_pid"])
-            if next_pid == interval["worker_tid"]:
-                position += 1
-                continue
-            next_comm = str(event.fields["next_comm"])
-            duration_ms = (overlap_end - overlap_start) / 1_000_000
-            replacements[(next_pid, next_comm)] += duration_ms
-            competitor_totals_ms[(next_pid, next_comm)] += duration_ms
+            if host_tid is not None and previous_pid == host_tid:
+                off_cpu_started_ns = event.timestamp_ns
+                off_cpu_state = str(event.fields["prev_state"])
+            if (
+                host_tid is not None
+                and next_pid == host_tid
+                and off_cpu_started_ns is not None
+            ):
+                worker_wakeups = wakeups_by_tid.get(host_tid, [])
+                wakeup_position = bisect_left(
+                    worker_wakeups, off_cpu_started_ns
+                )
+                wakeup_ns = (
+                    worker_wakeups[wakeup_position]
+                    if wakeup_position < len(worker_wakeups)
+                    and worker_wakeups[wakeup_position]
+                    <= event.timestamp_ns
+                    else None
+                )
+                scheduling_periods.append(
+                    {
+                        "layer_index": interval["layer_index"],
+                        "call_index": interval["call_index"],
+                        "cpu": interval["cpu"],
+                        "worker_comm": interval["worker_comm"],
+                        "host_tid": host_tid,
+                        "switch_out_ns": off_cpu_started_ns,
+                        "switch_in_ns": event.timestamp_ns,
+                        "duration_ms": (
+                            event.timestamp_ns - off_cpu_started_ns
+                        )
+                        / 1_000_000,
+                        "previous_state": off_cpu_state,
+                        "category": _state_category(off_cpu_state or ""),
+                        "wakeup_ns": wakeup_ns,
+                        "blocked_before_wakeup_ms": (
+                            (wakeup_ns - off_cpu_started_ns) / 1_000_000
+                            if wakeup_ns is not None
+                            else None
+                        ),
+                        "runnable_after_wakeup_ms": (
+                            (event.timestamp_ns - wakeup_ns) / 1_000_000
+                            if wakeup_ns is not None
+                            else None
+                        ),
+                    }
+                )
+                off_cpu_started_ns = None
+                off_cpu_state = None
+            current_pid = next_pid
+            current_comm = str(event.fields["next_comm"])
+            cursor_ns = event.timestamp_ns
             position += 1
+        if (
+            host_tid is not None
+            and current_pid is not None
+            and current_pid != host_tid
+            and interval["end_ns"] > cursor_ns
+        ):
+            duration_ms = (interval["end_ns"] - cursor_ns) / 1_000_000
+            replacements[(current_pid, current_comm)] += duration_ms
+            competitor_totals_ms[(current_pid, current_comm)] += duration_ms
         replacement_rows = [
             {"tid": tid, "comm": comm, "runtime_ms": runtime_ms}
             for (tid, comm), runtime_ms in sorted(
                 replacements.items(), key=lambda item: item[1], reverse=True
             )
         ]
-        attributed.append({**interval, "replacement_runtime": replacement_rows})
+        attributed.append(
+            {
+                **interval,
+                "host_worker_tid": host_tid,
+                "mapping_status": (
+                    "resolved" if host_tid is not None else "unresolved"
+                ),
+                "replacement_runtime": replacement_rows,
+            }
+        )
 
     off_cpu = [row["off_cpu_estimate_ms"] for row in attributed]
     attributed_runtime = [
         sum(item["runtime_ms"] for item in row["replacement_runtime"])
         for row in attributed
     ]
-    worker_tids = {row["worker_tid"] for row in attributed}
+    worker_tids = set(host_tids.values())
     wakeup_count = sum(len(wakeups_by_tid.get(tid, [])) for tid in worker_tids)
     competitors = [
         {"tid": tid, "comm": comm, "runtime_ms": runtime_ms}
@@ -425,11 +604,35 @@ def build_scheduler_attribution(
             competitor_totals_ms.items(), key=lambda item: item[1], reverse=True
         )
     ]
+    state_categories = sorted(
+        {period["category"] for period in scheduling_periods}
+    )
+    state_stats = {}
+    for category in state_categories:
+        durations = [
+            period["duration_ms"]
+            for period in scheduling_periods
+            if period["category"] == category
+        ]
+        state_stats[category] = {
+            "count": len(durations),
+            "total_ms": sum(durations),
+            "mean_ms": sum(durations) / len(durations),
+            "p95_ms": _percentile(durations, 0.95),
+            "max_ms": max(durations),
+        }
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "parsed_scheduler_events": parsed_events,
         "switch_events": sum(len(items) for items in switches_by_cpu.values()),
         "worker_wakeup_events": wakeup_count,
+        "worker_tid_mappings": mapping_rows,
+        "resolved_worker_mappings": sum(
+            row["status"] == "resolved" for row in mapping_rows
+        ),
+        "unresolved_worker_mappings": sum(
+            row["status"] != "resolved" for row in mapping_rows
+        ),
         "barrier_intervals": len(attributed),
         "barrier_off_cpu_ms": {
             "mean": sum(off_cpu) / len(off_cpu) if off_cpu else None,
@@ -448,6 +651,8 @@ def build_scheduler_attribution(
             "max": max(attributed_runtime) if attributed_runtime else None,
         },
         "top_competitors": competitors[:50],
+        "scheduling_periods": scheduling_periods,
+        "scheduling_state_stats": state_stats,
         "slowest_barriers": sorted(
             attributed,
             key=lambda row: row["off_cpu_estimate_ms"],
@@ -487,6 +692,7 @@ def _format_ms(value: float | None) -> str:
 def render_scheduler_attribution_markdown(summary: dict[str, Any]) -> str:
     off_cpu = summary["barrier_off_cpu_ms"]
     attributed = summary["attributed_nonworker_runtime_ms"]
+    capture = summary.get("capture") or {}
     lines = [
         "# CPU MoE Linux Scheduler Attribution",
         "",
@@ -498,25 +704,71 @@ def render_scheduler_attribution_markdown(summary: dict[str, Any]) -> str:
         f"| `sched_switch` events | {summary['switch_events']} |",
         f"| Worker wakeup events | {summary['worker_wakeup_events']} |",
         f"| Worker barrier intervals | {summary['barrier_intervals']} |",
+        f"| Resolved worker host-TID mappings | "
+        f"{summary['resolved_worker_mappings']} |",
+        f"| Unresolved worker host-TID mappings | "
+        f"{summary['unresolved_worker_mappings']} |",
         "",
-        "## Barrier scheduling delay",
+        "## Capture overhead",
         "",
-        "| Metric | Mean | P50 | P95 | Max |",
-        "| --- | ---: | ---: | ---: | ---: |",
-        "| Worker wall minus thread CPU | "
-        f"{_format_ms(off_cpu['mean'])} | {_format_ms(off_cpu['p50'])} | "
-        f"{_format_ms(off_cpu['p95'])} | {_format_ms(off_cpu['max'])} |",
-        "| Non-worker runtime observed on bound CPU | "
-        f"{_format_ms(attributed['mean'])} | "
-        f"{_format_ms(attributed['p50'])} | "
-        f"{_format_ms(attributed['p95'])} | "
-        f"{_format_ms(attributed['max'])} |",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        f"| Inference capture window | "
+        f"{capture.get('capture_seconds', 0.0):.3f} s |",
+        f"| Disable trace | {capture.get('disable_seconds', 0.0):.3f} s |",
+        f"| Export raw trace | {capture.get('export_seconds', 0.0):.3f} s |",
+        f"| Raw trace size | {capture.get('raw_trace_bytes', 0)} bytes |",
         "",
-        "## Top replacement tasks",
+        "## Worker PID-namespace mapping",
         "",
-        "| TID | Comm | Overlap runtime | Process snapshot |",
-        "| ---: | --- | ---: | --- |",
+        "| CPU | Worker comm | Container TID | Host TID | Status |",
+        "| ---: | --- | ---: | ---: | --- |",
     ]
+    for row in summary["worker_tid_mappings"]:
+        host_tid = row["host_tid"] if row["host_tid"] is not None else "n/a"
+        lines.append(
+            f"| {row['cpu']} | `{row['comm']}` | {row['container_tid']} | "
+            f"{host_tid} | {row['status']} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Barrier scheduling delay",
+            "",
+            "| Metric | Mean | P50 | P95 | Max |",
+            "| --- | ---: | ---: | ---: | ---: |",
+            "| Worker wall minus thread CPU | "
+            f"{_format_ms(off_cpu['mean'])} | "
+            f"{_format_ms(off_cpu['p50'])} | "
+            f"{_format_ms(off_cpu['p95'])} | "
+            f"{_format_ms(off_cpu['max'])} |",
+            "| Non-worker runtime observed on bound CPU | "
+            f"{_format_ms(attributed['mean'])} | "
+            f"{_format_ms(attributed['p50'])} | "
+            f"{_format_ms(attributed['p95'])} | "
+            f"{_format_ms(attributed['max'])} |",
+            "",
+            "## Worker switch-out states",
+            "",
+            "| State class | Periods | Total | Mean | P95 | Max |",
+            "| --- | ---: | ---: | ---: | ---: | ---: |",
+            *[
+                f"| `{category}` | {stats['count']} | "
+                f"{stats['total_ms']:.3f} ms | "
+                f"{stats['mean_ms']:.3f} ms | "
+                f"{stats['p95_ms']:.3f} ms | "
+                f"{stats['max_ms']:.3f} ms |"
+                for category, stats in summary[
+                    "scheduling_state_stats"
+                ].items()
+            ],
+            "",
+            "## Top replacement tasks",
+            "",
+            "| TID | Comm | Overlap runtime | Process snapshot |",
+            "| ---: | --- | ---: | --- |",
+        ]
+    )
     for row in summary["top_competitors"][:20]:
         identity = row.get("task_identity") or {}
         process = identity.get("tgid", "unknown")
@@ -531,8 +783,9 @@ def render_scheduler_attribution_markdown(summary: dict[str, Any]) -> str:
             "",
             "## Slowest worker barriers",
             "",
-            "| Layer | Call | CPU | Worker TID | Off-CPU | Top replacement |",
-            "| ---: | ---: | ---: | ---: | ---: | --- |",
+            "| Layer | Call | CPU | Container TID | Host TID | Off-CPU | "
+            "Top replacement |",
+            "| ---: | ---: | ---: | ---: | ---: | ---: | --- |",
         ]
     )
     for row in summary["slowest_barriers"][:30]:
@@ -545,15 +798,19 @@ def render_scheduler_attribution_markdown(summary: dict[str, Any]) -> str:
         )
         lines.append(
             f"| {row['layer_index']} | {row['call_index']} | {row['cpu']} | "
-            f"{row['worker_tid']} | {row['off_cpu_estimate_ms']:.3f} ms | "
+            f"{row['container_worker_tid']} | "
+            f"{row['host_worker_tid'] or 'n/a'} | "
+            f"{row['off_cpu_estimate_ms']:.3f} ms | "
             f"`{top}` |"
         )
     lines.extend(
         [
             "",
-            "`not captured` means the trace buffer did not contain enough "
-            "switch events for that interval; increase the per-CPU buffer or "
-            "verify the `mono` trace clock before drawing a conclusion.",
+            "`not captured` means either that worker's host-TID mapping was "
+            "unresolved or the trace buffer did not contain enough switch "
+            "events for the interval. Require resolved mappings, then "
+            "increase the per-CPU buffer or verify the `mono` trace clock "
+            "before drawing a conclusion.",
             "",
         ]
     )

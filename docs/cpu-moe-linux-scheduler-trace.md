@@ -8,10 +8,11 @@ barrier. It records the affected Linux TID and bound CPU, but it cannot name
 the task which ran on that CPU while the worker was absent.
 
 This benchmark-only trace adds that final attribution. During one measured
-request it records the kernel `sched_switch`, `sched_wakeup` and, when
-available, `sched_wakeup_new` events. The postprocessor intersects those
+request it records kernel `sched_switch` events and `sched_wakeup` events
+filtered to the uniquely named workers. The postprocessor intersects those
 events with every worker's barrier interval and reports:
 
+- the exact container-TID to tracefs host-TID mapping for every worker;
 - which TID and `comm` replaced the MoE worker;
 - how much of the barrier interval each replacement occupied;
 - the replacement's TGID, process name and command line when it is still live;
@@ -21,6 +22,21 @@ events with every worker's barrier interval and reports:
 
 It does not change GEMV, weight placement, NUMA sharding, worker affinity,
 barrier semantics or scheduler policy.
+
+Container `gettid()` values cannot be compared directly with tracefs TIDs:
+tracefs scheduler events use the host PID namespace. Each persistent worker is
+therefore assigned a unique kernel `comm` (`vmoe_c<cpu>`). The postprocessor
+matches that name and its fixed CPU in `sched_switch` before attributing any
+runtime. An unresolved or ambiguous mapping is reported explicitly and never
+falls back to the container TID.
+
+The 2026-08-18 NPU3 run resolved `0/28` mappings because another runtime
+component overwrote these worker names with generic `VLLM::Worker` names after
+thread creation. The fail-closed behavior remains useful—it prevents false
+attribution—but this mechanism must not currently be used to identify a
+specific competing process. The project now uses the in-worker wall/thread-CPU
+and involuntary-context-switch counters to establish preemption, and keeps this
+trace only as an experimental diagnostic.
 
 ## 2. Capture mechanism and permissions
 
@@ -38,6 +54,11 @@ instance may therefore reserve about 1.5 GiB even though only 28 rings receive
 events. The instance is disabled and removed after its raw text trace has been
 copied to the result directory.
 
+Unrelated system wakeups are filtered in tracefs rather than written to the
+raw trace. On the first unfiltered run they accounted for about one third of
+909,187 events; removing them reduces export time without removing worker
+switches, replacement-task transitions or matching worker wakeups.
+
 Run as root. If tracefs is not mounted, mount it once on the host:
 
 ```bash
@@ -51,13 +72,16 @@ events or write permission are unavailable; it never mounts tracefs itself.
 
 ## 3. Real NPU profile
 
-Use the already-built optional CPU extension and offline-packed artifact. No
-extension rebuild is required for this Python-only scheduler trace:
+This version adds stable worker names to the optional CPU extension. Rebuild
+that small extension once after switching to this branch; this does not rebuild
+vLLM or the main vLLM Ascend plugin:
 
 ```bash
 cd /workspace/lyt/vllm-ascend-kt
 source /workspace/lyt/scripts/use-miniforge.sh
 conda activate vllm-ascend-kt
+
+python tools/build_cpu_moe_extension.py build_ext --inplace
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
 source /usr/local/Ascend/nnal/atb/set_env.sh
@@ -107,14 +131,22 @@ scheduler_trace_summary.md    # top competitors and slowest barriers
 
 Read `scheduler_trace_summary.md` in this order:
 
-1. compare worker `wall - thread CPU` with observed non-worker runtime;
-2. inspect the top replacement TID/TGID/command line;
-3. check whether the same process repeatedly occupies several worker CPUs;
-4. distinguish `swapper/<cpu>:0` idle time from an actual runnable competitor;
-5. confirm the slowest barriers have capture coverage before changing affinity.
+1. require all worker PID-namespace mappings to be `resolved`;
+2. compare worker `wall - thread CPU` with observed non-worker runtime;
+3. inspect runnable-preempted versus sleeping/blocked switch-out states;
+4. inspect the top replacement TID/comm;
+5. distinguish `swapper/<cpu>:0` idle time from an actual runnable competitor;
+6. confirm the slowest barriers have capture coverage before changing affinity.
 
 Interpretation:
 
+- `runnable_preempted` (`prev_state=R/R+`) means the worker remained runnable;
+  this is expected when the current `TeamBarrier` calls
+  `std::this_thread::yield()`, so zero worker wakeup events is not by itself a
+  capture failure;
+- `sleeping_or_blocked` (`S/D/I`) means the worker stopped being runnable;
+  matching wakeup events then separate blocked time from post-wakeup runqueue
+  delay;
 - replacement runtime close to off-CPU time and a stable CANN/PyTorch/vLLM
   TID confirms same-CPU runqueue competition;
 - mostly idle runtime after a worker switch-out points toward yield, blocking
@@ -126,8 +158,12 @@ Interpretation:
 - small scheduler delay with low bandwidth means the remaining bottleneck is
   GEMV, memory placement or shard shape rather than Linux scheduling.
 
-The trace itself adds scheduler-event recording and large-file output. Use it
-for attribution only; use the matching untraced run for headline throughput.
+The request wall clock now stops immediately when `llm.generate` returns.
+Trace disable and raw-text export are reported separately as
+`disable_seconds` and `export_seconds`; large-file export no longer inflates
+TTFT, ITL or request wall time. The trace itself still adds scheduler-event
+recording overhead. Use it for attribution only and use the matching untraced
+run for headline throughput.
 
 ## 5. CPU-only parser test
 

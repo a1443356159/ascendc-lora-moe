@@ -457,6 +457,7 @@ def run_profile_workload(
             )
             scheduler_capture.start()
         started = time.perf_counter()
+        generation_finished = None
         try:
             request_output = llm.generate(
                 {"prompt_token_ids": prompt_token_ids},
@@ -464,9 +465,10 @@ def run_profile_workload(
                 use_tqdm=False,
             )[0]
         finally:
+            generation_finished = time.perf_counter()
             if scheduler_capture is not None:
                 scheduler_capture_metadata = scheduler_capture.stop()
-        wall_seconds = time.perf_counter() - started
+        wall_seconds = generation_finished - started
         completion = request_output.outputs[0]
         latency = calculate_latency_metrics(
             input_tokens=len(request_output.prompt_token_ids or ()),

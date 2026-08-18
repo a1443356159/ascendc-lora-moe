@@ -1259,3 +1259,65 @@ git diff --check：通过
 没有启动模型服务、没有采集真实scheduler trace、没有运行NPU测试。下一步由用户在宿主机
 用NPU3执行单次P0 trace，首先比较`wall - thread CPU`与captured replacement runtime覆盖率，
 随后再根据top TID/TGID决定CPU隔离、IRQ affinity或调度策略实验。
+
+### `THIS COMMIT` — `test(moe): harden scheduler PID attribution`
+
+目标：修复首次真实trace暴露的容器TID与tracefs宿主机TID不可直接比较问题，避免把worker
+自身运行时间误报为replacement/idle runtime，并把大体积raw trace导出耗时从请求wall time
+中剥离。
+
+主要变化：
+
+- persistent NUMA executor为每个固定CPU worker设置唯一、稳定且不超过Linux `comm`长度的
+  `vmoe_c<cpu>`线程名；不改变线程亲和性、任务分配、barrier或GEMV计算；
+- scheduler后处理通过`worker comm + bound CPU`从`sched_switch/sched_wakeup`建立容器TID到
+  tracefs宿主机TID的一次性映射；映射未观察到或存在歧义时明确标记为unresolved且拒绝旧的
+  容器TID fallback，防止再次生成看似完整但实际错误的idle归因；
+- tracefs在内核侧把`sched_wakeup`过滤为28个唯一worker comm，不再导出首次运行中约30万条
+  无关wakeup事件；完整`sched_switch`仍保留，以重建worker离核期间的全部replacement链；
+- barrier归因从已解析的宿主机TID重建每个off-CPU period，记录`prev_state`并区分
+  `runnable_preempted`与`sleeping_or_blocked`，同时保留replacement runtime和wakeup延迟字段；
+- `run_cpu_profile.py`在`llm.generate`返回时立即冻结request wall clock；trace disable、raw文本
+  导出与capture window分别写入metadata和Markdown，不再把此前约30秒的149 MiB导出时间计入
+  推理wall；
+- 更新Linux scheduler trace文档和合成测试。回归样例明确使用不同的container TID和host
+  TID，并增加unresolved映射不得产生伪归因的失败保护。
+
+CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/benchmarks/test_cpu_moe_scheduler_trace.py \
+  tests/ut/benchmarks/test_cpu_moe_worker_trace.py
+结果：通过
+旧149 MiB raw trace离线重放：0/28 mappings resolved，replacement runtime强制为0，符合预期
+```
+
+未执行：optional CPU extension重编、扩展数值测试、真实trace复测和任何NPU模型加载。C++
+线程名变更要求用户先运行`python tools/build_cpu_moe_extension.py build_ext --inplace`。
+已知限制：tracefs只记录active worker CPU，因此由其他CPU发出的wakeup可能不可见；当前
+`TeamBarrier`使用`std::this_thread::yield()`，其关键拖尾应首先由`prev_state=R/R+`和
+`sched_switch`直接判定，worker wakeup计数为0不再被单独视为采集失败。
+
+用户重编extension后在NPU3完成真实单request复测：
+
+```text
+result: /workspace/lyt/results/cpu-moe-profile/
+        20260818T080428Z-p0-in128-out16-r1
+request wall / TTFT: 18.119 s / 8.554 s
+Decode: 1.568 token/s, backend 504.367 ms/token, GEMM 484.163 ms/token
+worker barrier off-CPU: mean 1.569 ms, P95 6.444 ms, max 10.446 ms
+PID mapping: 0/28 resolved
+trace capture / raw export: 18.120 s / 37.625 s
+```
+
+唯一worker名称没有出现在raw trace；运行时后续把线程`comm`覆盖为通用的
+`VLLM::Worker`/`VLLM::Worker_TP`，因此`comm + CPU`方案无法可靠区分CPU MoE worker与
+进程内其他线程。fail-closed逻辑正确阻止了旧实现把容器TID当宿主机TID后生成伪造的
+replacement/idle归因，但“具体是谁抢占”仍不可用。raw trace中虽有大量其他runnable实体，
+在host TID未解析前不能归属到特定barrier。
+
+本阶段到此保留为诊断工具，不再继续投入PID namespace映射。已有worker内部
+`wall - CLOCK_THREAD_CPUTIME_ID`和`ru_nivcsw`足以判断是否发生调度抢占；下一步转到独立
+CPU微基准验证低优先级`SCHED_RR`或真正独占cpuset能否保护固定Decode worker，随后在新分支
+做默认关闭的生产A/B开关。

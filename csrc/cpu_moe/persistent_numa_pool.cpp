@@ -7,8 +7,12 @@
 
 #include "persistent_numa_pool.h"
 
+#include <pthread.h>
+
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdio>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
@@ -20,6 +24,19 @@ namespace vllm_ascend::cpu_moe {
 
 namespace {
 constexpr int kSpinClockCheckIterations = 256;
+constexpr std::size_t kLinuxThreadNameBytes = 16;
+
+void NameWorkerForSchedulerTrace(int cpu_id) {
+  char name[kLinuxThreadNameBytes];
+  const int length = std::snprintf(name, sizeof(name), "vmoe_c%d", cpu_id);
+  if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(name)) {
+    return;
+  }
+  // This is diagnostic metadata only. Failure must not make the production
+  // CPU MoE executor unusable, while a successful name gives tracefs a stable
+  // worker identity across host/container PID namespaces.
+  (void)pthread_setname_np(pthread_self(), name);
+}
 }  // namespace
 
 struct PersistentNumaExecutor::RunContext {
@@ -157,6 +174,7 @@ void PersistentNumaExecutor::StopAndJoin() {
 
 void PersistentNumaExecutor::WorkerLoop(int worker_index,
                                         WorkerState* state) {
+  NameWorkerForSchedulerTrace(topology_.cpu_ids[worker_index]);
   cpu_set_t original_affinity;
   const int bind_error =
       BindCurrentThread(topology_.cpu_ids[worker_index], &original_affinity);
