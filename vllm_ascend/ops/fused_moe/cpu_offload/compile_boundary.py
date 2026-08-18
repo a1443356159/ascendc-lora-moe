@@ -54,7 +54,7 @@ _CPU_MOE_COMPILE_LIBRARY.define(
     "Tensor topk_weights, Tensor owner_w13, Tensor owner_w2, "
     "Tensor numa_tp_w13, Tensor numa_tp_w2, "
     "int[] cpu_ids, int[] node_offsets, int decode_threads_per_numa, "
-    "int decode_spin_us) -> Tensor"
+    "int decode_spin_us, Tensor(a!) output) -> ()"
 )
 
 
@@ -82,7 +82,8 @@ def _cpu_moe_offload_numa_tp(
     node_offsets: list[int],
     decode_threads_per_numa: int,
     decode_spin_us: int,
-) -> torch.Tensor:
+    output: torch.Tensor,
+) -> None:
     hidden_cpu, ids_cpu, weights_cpu = _copy_routing_inputs_to_cpu(
         hidden_states, topk_ids, topk_weights
     )
@@ -113,15 +114,14 @@ def _cpu_moe_offload_numa_tp(
             node_offsets,
             False,
         )
-    return output_cpu.to(device=hidden_states.device, dtype=hidden_states.dtype)
+    output.copy_(output_cpu)
 
 
 def _fake_cpu_moe_boundary(
-    hidden_states: torch.Tensor,
     *_args,
     **_kwargs,
-) -> torch.Tensor:
-    return torch.empty_like(hidden_states)
+) -> None:
+    return None
 
 
 _CPU_MOE_COMPILE_LIBRARY.impl(
@@ -146,9 +146,10 @@ def run_numa_tp_boundary(
     node_offsets: list[int],
     decode_threads_per_numa: int,
     decode_spin_us: int,
+    output: torch.Tensor,
 ) -> torch.Tensor:
-    """Run Prefill or Decode through one opaque heterogeneous boundary."""
-    return torch.ops.vllm_ascend.cpu_moe_offload_numa_tp(
+    """Run one heterogeneous boundary into a persistent NPU output buffer."""
+    torch.ops.vllm_ascend.cpu_moe_offload_numa_tp(
         hidden_states,
         topk_ids,
         topk_weights,
@@ -160,4 +161,6 @@ def run_numa_tp_boundary(
         node_offsets,
         decode_threads_per_numa,
         decode_spin_us,
+        output,
     )
+    return output

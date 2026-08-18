@@ -28,9 +28,13 @@ from vllm_ascend.ops.fused_moe.cpu_offload.compile_boundary import (
     CPU_MOE_COMPILE_SPLITTING_OPS,
     MOE_RUNNER_BOUNDARY_OPS,
     build_cpu_moe_compile_splitting_ops,
+    run_numa_tp_boundary,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.method import validate_cpu_moe_offload_layer
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_tp_backend import (
+    PackedNumaTpCpuMoEBackend,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.placement import ExpertPlacement
 
 CPU_MOE_ENV_NAMES = (
@@ -119,7 +123,8 @@ def test_compile_boundary_has_fake_shape_contract():
         topk_ids = torch.empty(1, 2, dtype=torch.int64)
         topk_weights = torch.empty(1, 2)
         packed_weight = torch.empty(1)
-        output = torch.ops.vllm_ascend.cpu_moe_offload_numa_tp(
+        output_buffer = torch.empty_like(hidden_states)
+        result = torch.ops.vllm_ascend.cpu_moe_offload_numa_tp(
             hidden_states,
             topk_ids,
             topk_weights,
@@ -131,6 +136,21 @@ def test_compile_boundary_has_fake_shape_contract():
             [0, 1],
             1,
             0,
+            output_buffer,
+        )
+        wrapped_output = run_numa_tp_boundary(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            packed_weight,
+            packed_weight,
+            packed_weight,
+            packed_weight,
+            [0],
+            [0, 1],
+            1,
+            0,
+            output_buffer,
         )
 
     assert CPU_MOE_COMPILE_SPLITTING_OPS == (
@@ -143,8 +163,26 @@ def test_compile_boundary_has_fake_shape_contract():
     assert "vllm::moe_forward" in splitting_ops
     assert "vllm::moe_forward_shared" in splitting_ops
     assert CPU_MOE_BOUNDARY_OP in splitting_ops
-    assert output.shape == hidden_states.shape
-    assert output.dtype == hidden_states.dtype
+    assert result is None
+    assert wrapped_output is output_buffer
+    assert output_buffer.shape == hidden_states.shape
+    assert output_buffer.dtype == hidden_states.dtype
+
+
+def test_compile_boundary_reuses_a_stable_distinct_output_buffer():
+    backend = object.__new__(PackedNumaTpCpuMoEBackend)
+    backend._compile_output_buffers = {}
+    hidden_states = torch.empty(1, 8, dtype=torch.bfloat16)
+
+    first = backend._get_compile_output_buffer(hidden_states)
+    second = backend._get_compile_output_buffer(hidden_states)
+    other_shape = backend._get_compile_output_buffer(
+        torch.empty(2, 8, dtype=torch.bfloat16)
+    )
+
+    assert first is second
+    assert first.data_ptr() != hidden_states.data_ptr()
+    assert other_shape is not first
 
 
 def test_compile_boundary_splits_the_outer_opaque_moe_runner_ops():

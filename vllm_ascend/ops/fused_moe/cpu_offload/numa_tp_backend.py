@@ -86,6 +86,26 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         self._owner_w2: torch.Tensor | None = None
         self._tp_w13: torch.Tensor | None = None
         self._tp_w2: torch.Tensor | None = None
+        self._compile_output_buffers: dict[
+            tuple[torch.device, torch.dtype, tuple[int, ...], tuple[int, ...]],
+            torch.Tensor,
+        ] = {}
+
+    def _get_compile_output_buffer(
+        self, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """Return a stable-address output for downstream ACLGraph replay."""
+        key = (
+            hidden_states.device,
+            hidden_states.dtype,
+            tuple(hidden_states.shape),
+            tuple(hidden_states.stride()),
+        )
+        output = self._compile_output_buffers.get(key)
+        if output is None:
+            output = torch.empty_like(hidden_states)
+            self._compile_output_buffers[key] = output
+        return output
 
     def prepare_weights(
         self, w13_weight: torch.Tensor, w2_weight: torch.Tensor
@@ -306,6 +326,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         node_offsets = list(self.topology.node_offsets)
         if self._tp_w13 is None or self._tp_w2 is None:
             raise RuntimeError("NUMA-TP weights were not prepared")
+        output = self._get_compile_output_buffer(hidden_states)
         return run_numa_tp_boundary(
             hidden_states,
             topk_ids,
@@ -318,4 +339,5 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             node_offsets,
             self.decode_threads_per_numa,
             self.decode_spin_us,
+            output,
         )

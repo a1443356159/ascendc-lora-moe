@@ -10,7 +10,9 @@
 外层已经使用opaque的`vllm::moe_forward`/`vllm::moe_forward_shared`封装整个MoE runner，
 Dynamo看不到嵌套的CPU边界；因此`PIECEWISE`必须在这两个外层runner op处切分，同时保留
 内层CPU边界作为运行时契约。CPU传输、persistent NUMA executor和CPU权重均留在图外，
-MoE层之间的NPU子图由现有vLLM-Ascend编译和ACLGraph机制处理。
+MoE层之间的NPU子图由现有vLLM-Ascend编译和ACLGraph机制处理。每层为每种实际shape持有一个
+强引用的静态NPU输出buffer；H2D通过`copy_`覆盖该buffer，保证下游ACLGraph capture与replay
+始终读取相同设备地址。
 
 实验默认关闭，仅支持当前`packed_numa_tp`路径。启用时必须关闭phase/backend/worker/
 scheduler/page-audit等observer，避免计时副作用进入编译图或污染端到端结果。
@@ -187,4 +189,6 @@ graph boundary；不能运行也是有效结论，不应静默回退到eager后�
 - CPU边界仍同步执行，不能隐藏D2H、CPU计算或H2D；
 - 整个MoE runner暂时留在图外，不只CPU kernel和设备传输；实验评估的是MoE层之间其余NPU
   子图的编译收益；
+- 静态输出buffer按层、device、dtype、shape和stride缓存；当前实验只支持单请求，不允许同一
+  层并发覆盖同一个buffer；
 - 本分支尚未在真实NPU上验证，不能把CPU-only FakeTensor测试视为ACLGraph兼容性证明。

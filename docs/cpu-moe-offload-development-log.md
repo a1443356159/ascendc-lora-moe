@@ -1707,3 +1707,15 @@ op；新增的`vllm_ascend::cpu_moe_offload_numa_tp`嵌套在其真实实现内�
 下一步在同一实验分支让CPU MoE覆盖写回外层`vllm::moe_forward`已经声明为mutable的
 `hidden_states`静态NPU buffer，并返回同一个tensor。不能用额外`synchronize()`掩盖该问题；
 必须从数据流上保证eager边界前后地址稳定。
+
+地址稳定修复不直接覆盖输入tensor：虽然外层runner把`hidden_states`声明为mutable，但其
+custom-op返回值仍按独立输出建模，直接返回输入会制造未声明的input/output alias。改为每个
+MoE backend按`device/dtype/shape/stride`缓存强引用的独立NPU输出buffer，CPU结果通过跨设备
+`copy_`写入该buffer；capture和后续replay均返回同一对象。内层CPU op改为显式mutate传入的
+output且不返回tensor，使dispatcher schema与真实副作用一致。该设计保留单请求实验约束；
+未来若支持同shape并发请求，需要按执行slot而非只按shape分配静态buffer。
+
+CPU-only验证：CPU MoE配置、benchmark driver和编译边界组合回归`53 passed`；包含真实FX
+`should_split`、mutable void schema、FakeTensor wrapper返回同一output对象以及同shape地址复用
+的定向文件为`44 passed`；`py_compile`和`git diff --check`通过。没有启动模型或NPU，下一步
+必须用相同NPU 6 compile命令确认capture后首次request不再出现`AddRmsNormBias`失效地址。
