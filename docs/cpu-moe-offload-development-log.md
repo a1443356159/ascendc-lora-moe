@@ -1719,3 +1719,10 @@ CPU-only验证：CPU MoE配置、benchmark driver和编译边界组合回归`53 
 `should_split`、mutable void schema、FakeTensor wrapper返回同一output对象以及同shape地址复用
 的定向文件为`44 passed`；`py_compile`和`git diff --check`通过。没有启动模型或NPU，下一步
 必须用相同NPU 6 compile命令确认capture后首次request不再出现`AddRmsNormBias`失效地址。
+
+NPU 6真实验证成功。日志确认`PIECEWISE=1`、完成ACLGraph capture并进入`Replaying aclgraph`；
+128/2048/4096输入的Decode中位数分别为`5.764/5.928/5.968 tok/s`，ITL为
+`173.487/168.695/167.570 ms`，ITL CoV均不超过1.28%，九个请求均未损坏。相对严格NUMA后
+开启详细observer的最佳`4.320 tok/s/231.470 ms`，吞吐约提高33%、ITL约降低25%；由于observer
+配置不同，该百分比只作为方向性结果，下一步需要compile模式的图外CPU-only detailed profile
+分离CPU MoE与剩余时间。Compile本身耗时20.66秒，engine初始化阶段共45.59秒。

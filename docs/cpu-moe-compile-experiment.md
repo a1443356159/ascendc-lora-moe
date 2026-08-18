@@ -183,6 +183,27 @@ MoE分阶段时间。主要比较Run 2/3的稳定值：
 `environment.json`。本实验的第一目标就是判断当前Ascend PIECEWISE路径是否能承载每层CPU
 graph boundary；不能运行也是有效结论，不应静默回退到eager后报告性能。
 
+## NPU 6实验结果
+
+提交`546726ec`在NPU 6、96个CPU MoE worker、7个NUMA node、每node 4个Decode worker下完成
+128/2048/4096输入和32-token输出的单engine测试。日志明确出现`PIECEWISE=1`和
+`Replaying aclgraph`，所有九个请求均`is_corrupted=false`。
+
+| Input | TTFT | Mean ITL | Decode tok/s | ITL CoV |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1.124 s | 173.487 ms | 5.764 | 1.280% |
+| 2048 | 7.687 s | 168.695 ms | 5.928 | 0.199% |
+| 4096 | 16.104 s | 167.570 ms | 5.968 | 0.703% |
+
+相对此前严格NUMA布局后、开启详细observer的最佳128-token结果`231.470 ms/4.320 tok/s`，
+新结果ITL降低约25%、吞吐提高约33%。这不是严格A/B，因为新结果关闭了observer；精确compile
+收益仍需同配置observer-free eager对照。旧详细profile的CPU MoE约`120 ms/token`，据此估算
+compile后非CPU-MoE部分从约`111 ms`降至约`48--53 ms/token`。
+
+Compile阶段耗时`20.66 s`，engine的profile、KV cache和warmup初始化共`45.59 s`；这是启动
+成本，不进入稳定请求ITL。原始汇总位于
+`results/cpu-moe-compile-piecewise-curve/20260818T171940Z-p0-prefill-curve/`。
+
 ## 当前限制
 
 - 只支持`packed_numa_tp`、TP/EP/PP均为1、单请求；
@@ -191,4 +212,4 @@ graph boundary；不能运行也是有效结论，不应静默回退到eager后�
   子图的编译收益；
 - 静态输出buffer按层、device、dtype、shape和stride缓存；当前实验只支持单请求，不允许同一
   层并发覆盖同一个buffer；
-- 本分支尚未在真实NPU上验证，不能把CPU-only FakeTensor测试视为ACLGraph兼容性证明。
+- 已在NPU 6验证单请求Decode capture/replay；尚未验证并发请求或其他capture size。
