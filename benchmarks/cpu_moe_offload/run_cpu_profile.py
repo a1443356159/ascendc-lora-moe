@@ -28,6 +28,12 @@ from cpu_profile_common import (  # noqa: E402
     render_profile_markdown,
     render_repeated_profile_markdown,
 )
+from scheduler_trace import (  # noqa: E402
+    TracefsSchedulerCapture,
+    parse_cpu_list,
+    resolve_decode_trace_cpus,
+    write_scheduler_trace_outputs,
+)
 from worker_trace import write_worker_trace_outputs  # noqa: E402
 
 PROFILE_SEED_TEXT = (
@@ -106,6 +112,33 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--cpu-scheduler-trace",
+        action="store_true",
+        help=(
+            "Capture tracefs sched_switch/sched_wakeup events on active "
+            "packed_numa_tp Decode worker CPUs and attribute barrier "
+            "off-CPU time to replacement tasks. Implies --cpu-worker-trace."
+        ),
+    )
+    parser.add_argument(
+        "--scheduler-trace-root",
+        type=Path,
+        help="Explicit tracefs mount; defaults to /sys/kernel/tracing.",
+    )
+    parser.add_argument(
+        "--scheduler-trace-cpus",
+        help=(
+            "Explicit CPUs to trace. By default select the first active "
+            "decode workers from every NUMA node in --cpu-cpuset."
+        ),
+    )
+    parser.add_argument(
+        "--scheduler-trace-buffer-kb",
+        type=int,
+        default=8192,
+        help="Tracefs buffer KiB per traced CPU (default: 8192).",
+    )
+    parser.add_argument(
         "--output-root",
         type=Path,
         default=Path("/workspace/lyt/results/cpu-moe-profile"),
@@ -149,6 +182,16 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError(f"{args.cpu_backend} requires --cpu-cpuset")
     if args.cpu_worker_trace and args.cpu_backend != "packed_numa_tp":
         raise ValueError("cpu-worker-trace requires cpu-backend=packed_numa_tp")
+    if args.cpu_scheduler_trace and args.cpu_backend != "packed_numa_tp":
+        raise ValueError(
+            "cpu-scheduler-trace requires cpu-backend=packed_numa_tp"
+        )
+    if args.cpu_scheduler_trace:
+        args.cpu_worker_trace = True
+    if args.scheduler_trace_cpus:
+        parse_cpu_list(args.scheduler_trace_cpus)
+    if args.scheduler_trace_buffer_kb < 1024:
+        raise ValueError("scheduler-trace-buffer-kb must be at least 1024")
     if args.max_model_len < args.input_tokens + args.output_tokens:
         raise ValueError("max-model-len must cover input-tokens + output-tokens")
 
@@ -204,6 +247,9 @@ def print_plan(args: argparse.Namespace) -> None:
                 "detailed_backend_timing": True,
                 "worker_trace": args.cpu_worker_trace,
                 "worker_scheduler_attribution": args.cpu_worker_trace,
+                "linux_scheduler_trace": args.cpu_scheduler_trace,
+                "scheduler_trace_cpus": args.scheduler_trace_cpus,
+                "scheduler_trace_buffer_kb": args.scheduler_trace_buffer_kb,
                 "max_num_batched_tokens": args.max_num_batched_tokens,
             },
             indent=2,
@@ -384,16 +430,42 @@ def run_profile_workload(
     profiles = []
     summaries = []
     requests = []
+    scheduler_trace_cpus: list[int] = []
+    if args.cpu_scheduler_trace:
+        scheduler_trace_cpus = (
+            parse_cpu_list(args.scheduler_trace_cpus)
+            if args.scheduler_trace_cpus
+            else resolve_decode_trace_cpus(
+                args.cpu_cpuset,
+                args.cpu_decode_threads_per_numa,
+            )
+        )
     for run_index in range(1, args.repeats + 1):
         print(f"Run {run_index}/{args.repeats}: resetting metrics", flush=True)
+        run_dir = output_dir / f"run-{run_index:02d}"
+        run_dir.mkdir()
         llm.apply_model(reset_cpu_moe_phase_metrics)
         llm.apply_model(reset_cpu_moe_backend_metrics)
+        scheduler_capture = None
+        scheduler_capture_metadata = None
+        if args.cpu_scheduler_trace:
+            scheduler_capture = TracefsSchedulerCapture(
+                run_dir / "scheduler_trace.txt",
+                scheduler_trace_cpus,
+                tracefs_root=args.scheduler_trace_root,
+                buffer_size_kb=args.scheduler_trace_buffer_kb,
+            )
+            scheduler_capture.start()
         started = time.perf_counter()
-        request_output = llm.generate(
-            {"prompt_token_ids": prompt_token_ids},
-            sampling_params=sampling_params,
-            use_tqdm=False,
-        )[0]
+        try:
+            request_output = llm.generate(
+                {"prompt_token_ids": prompt_token_ids},
+                sampling_params=sampling_params,
+                use_tqdm=False,
+            )[0]
+        finally:
+            if scheduler_capture is not None:
+                scheduler_capture_metadata = scheduler_capture.stop()
         wall_seconds = time.perf_counter() - started
         completion = request_output.outputs[0]
         latency = calculate_latency_metrics(
@@ -439,11 +511,19 @@ def run_profile_workload(
             "backend_metrics": backend_metrics,
             "summary": summary,
         }
-        run_dir = output_dir / f"run-{run_index:02d}"
-        run_dir.mkdir()
         if args.cpu_worker_trace:
             trace_summary = write_worker_trace_outputs(run_dir, backend_metrics)
             profile["worker_trace_summary"] = trace_summary
+        if args.cpu_scheduler_trace:
+            if scheduler_capture_metadata is None:
+                raise RuntimeError("scheduler trace capture did not stop cleanly")
+            scheduler_summary = write_scheduler_trace_outputs(
+                run_dir,
+                backend_metrics,
+                run_dir / "scheduler_trace.txt",
+                scheduler_capture_metadata,
+            )
+            profile["scheduler_trace_summary"] = scheduler_summary
         write_json(run_dir / "request.json", request)
         write_json(run_dir / "cpu_profile.json", profile)
         (run_dir / "cpu_profile_summary.md").write_text(
@@ -489,6 +569,8 @@ def main() -> int:
     if args.print_plan:
         print_plan(args)
         return 0
+    if args.cpu_scheduler_trace:
+        TracefsSchedulerCapture.validate_environment(args.scheduler_trace_root)
 
     output_dir = make_output_dir(args)
     write_json(output_dir / "environment.json", environment_snapshot(args))

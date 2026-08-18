@@ -1212,3 +1212,50 @@ git diff --check：通过
 下一步从本提交建立独立scheduler-trace分支，采集真实进程的`sched_switch`、`sched_wakeup`
 和worker TID/CPU映射，自动回答拖尾worker被哪个线程或内核执行实体替换，而不修改GEMV、
 NUMA切片和同步协议。
+
+## `feature/cpu-moe-scheduler-trace`
+
+### `THIS COMMIT` — `perf(moe): attribute worker stalls with scheduler trace`
+
+目标：在不修改CPU MoE计算、权重布局和同步协议的前提下，把schema-v3 worker timeline中
+已经确认的约5--8 ms barrier off-CPU区间归因到Linux实际调度的替代任务，结束根据wall
+timestamp猜测竞争来源的循环。
+
+主要变化：
+
+- 新增benchmark-only `scheduler_trace.py`，直接使用tracefs private instance采集
+  `sched_switch`、`sched_wakeup`和可用时的`sched_wakeup_new`，不依赖当前镜像缺少的
+  `perf`、`trace-cmd`或`bpftrace`；
+- 默认根据`--cpu-cpuset`的sysfs NUMA链接选择每node前
+  `--cpu-decode-threads-per-numa`个固定Decode worker CPU，只记录实际活跃CPU；支持显式CPU
+  override和每CPU buffer配置；
+- `run_cpu_profile.py --cpu-scheduler-trace`在每个measured request前启用trace、请求结束后立即
+  停止并复制raw trace；该选项自动启用既有26列`--cpu-worker-trace`；
+- 后处理使用共同的`CLOCK_MONOTONIC`时间基准，把每个CPU上的run segment与具体
+  layer/call/worker barrier区间求交，输出非worker runtime、idle runtime、top replacement
+  TID/comm和最慢barrier；对仍存活任务额外快照TGID、进程名、命令行和CPU allowed list；
+- 每个`run-XX`新增`scheduler_trace.txt`、`scheduler_trace_summary.json`和
+  `scheduler_trace_summary.md`；完整权限、NPU3命令、buffer边界和解释规则记录在
+  `docs/cpu-moe-linux-scheduler-trace.md`；
+- 新增CPU-only合成trace测试，覆盖CPU list/NUMA active-worker解析、switch/wakeup文本解析、
+  worker TID匹配、idle核算和替代任务聚合。
+
+实现边界：tracefs需要宿主机root且必须已经挂载；runner只检查并使用，不自动mount。默认
+8 MiB ring按所有online CPU分配；当前192-CPU机器的private instance可能保留约1.5 GiB，
+但只有28个活跃CPU写入事件。scheduler trace本身有开销，仅用于归因，吞吐仍以相同配置的
+untraced profile为准。本提交不增加运行时环境变量，也不修改optional C++ extension，因此
+不需要重新编译CPU算子。
+
+CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q tests/ut/benchmarks
+结果：33 passed，14 warnings
+Python compileall：通过
+git diff --check：通过
+```
+
+14个warning均为环境既有`torch.jit.script_method`弃用提示。当前沙箱没有挂载可写tracefs，
+没有启动模型服务、没有采集真实scheduler trace、没有运行NPU测试。下一步由用户在宿主机
+用NPU3执行单次P0 trace，首先比较`wall - thread CPU`与captured replacement runtime覆盖率，
+随后再根据top TID/TGID决定CPU隔离、IRQ affinity或调度策略实验。

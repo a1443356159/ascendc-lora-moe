@@ -557,6 +557,21 @@ bytes, not a hardware DDR counter. See
 `docs/cpu-moe-worker-timeline-profile.md` for the exact command and
 interpretation.
 
+To identify which task actually runs on a worker CPU during the measured
+`wall - thread CPU` gap, run the same `packed_numa_tp` profile as root with:
+
+```text
+--cpu-scheduler-trace --repeats 1
+```
+
+This implies `--cpu-worker-trace` and uses an isolated tracefs instance to
+capture `sched_switch/sched_wakeup` only on the active Decode worker CPUs. It
+writes `scheduler_trace.txt`, `scheduler_trace_summary.json` and
+`scheduler_trace_summary.md` under `run-01`. No `perf` package is required.
+The trace changes measurement overhead and is for attribution, not headline
+throughput. Mount/permission requirements, the full NPU3 command and report
+interpretation are documented in `docs/cpu-moe-linux-scheduler-trace.md`.
+
 For `packed_neon`, W13/activation/W2 timings partition the parallel expert wall
 time in proportion to accumulated per-expert task time. For phased
 `packed_numa` Prefill, the duration of each phase is the maximum node duration;
