@@ -12,15 +12,19 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from vllm_ascend.ops.fused_moe.cpu_offload.fp32_weights import (
-    convert_cpu_expert_weights_to_fp32,
-)
+from vllm_ascend.ops.fused_moe.cpu_offload import numa_tp_backend
+from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
 from vllm_ascend.ops.fused_moe.cpu_offload.extension import (
     ensure_cpu_moe_extension_loaded,
 )
-from vllm_ascend.ops.fused_moe.cpu_offload.config import CpuMoEOffloadConfig
+from vllm_ascend.ops.fused_moe.cpu_offload.fp32_weights import (
+    convert_cpu_expert_weights_to_fp32,
+)
 from vllm_ascend.ops.fused_moe.cpu_offload.method import (
     AscendCpuOffloadFusedMoEMethod,
+)
+from vllm_ascend.ops.fused_moe.cpu_offload.numa_tp_backend import (
+    PackedNumaTpCpuMoEBackend,
 )
 from vllm_ascend.ops.fused_moe.cpu_offload.packed_weights import (
     NUMA_TP_W13,
@@ -297,6 +301,63 @@ def test_runtime_rejects_incompatible_kernel_layout_manifest(tmp_path):
             expected_intermediate_size=INTERMEDIATE_SIZE,
             expected_numa_node_count=NUMA_NODES,
         )
+
+
+def test_prepacked_backend_rehomes_mapped_weights_before_use(monkeypatch):
+    mapped = (
+        torch.randn(4, 6, 8, 4),
+        torch.randn(4, 2, 12, 4),
+        torch.randn(2, 4, 3, 8, 4),
+        torch.randn(2, 4, 2, 6, 4),
+    )
+    relocated = tuple(tensor.clone() for tensor in mapped)
+    calls = []
+
+    monkeypatch.setattr(
+        numa_tp_backend,
+        "load_packed_expert_layer",
+        lambda *_args, **_kwargs: mapped,
+    )
+
+    def fake_rehome(*args):
+        calls.append(args)
+        return relocated
+
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "cpu_moe_rehome_prepacked_weights_numa",
+        fake_rehome,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops._C_ascend,
+        "cpu_moe_init_persistent_numa_executor",
+        lambda *_args: torch.tensor([4, 2, 4, 1], dtype=torch.int64),
+        raising=False,
+    )
+    backend = PackedNumaTpCpuMoEBackend.__new__(PackedNumaTpCpuMoEBackend)
+    backend.topology = SimpleNamespace(
+        cpu_ids=(0, 1, 48, 49),
+        node_offsets=(0, 2, 4),
+        node_count=2,
+    )
+    backend.executor_stats = None
+
+    owner_w13, owner_w2 = backend.load_prepacked_weights(
+        "/packed",
+        7,
+        num_experts=4,
+        hidden_size=8,
+        intermediate_size=6,
+        source_model_path="/model",
+    )
+
+    assert calls == [(*mapped, [0, 1, 48, 49], [0, 2, 4])]
+    assert owner_w13 is relocated[0]
+    assert owner_w2 is relocated[1]
+    assert backend._tp_w13 is relocated[2]
+    assert backend._tp_w2 is relocated[3]
+    assert backend.executor_stats == (4, 2, 4, 1)
 
 
 def test_method_uses_direct_loader_instead_of_online_pack(tmp_path):

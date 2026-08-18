@@ -84,6 +84,7 @@ def _require_numa_tp_extension() -> None:
         name
         for name in (
             "cpu_moe_pack_weights_numa_tp",
+            "cpu_moe_rehome_prepacked_weights_numa",
             "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
         )
         if not hasattr(torch.ops._C_ascend, name)
@@ -94,6 +95,42 @@ def _require_numa_tp_extension() -> None:
 
 def _unpack_rows(packed: torch.Tensor) -> torch.Tensor:
     return packed.permute(0, 2, 1).reshape(packed.shape[0] * 4, packed.shape[1])
+
+
+def test_rehome_prepacked_weights_preserves_values_and_replaces_storage() -> None:
+    _require_numa_tp_extension()
+    cpu_ids, node_offsets, _ = _available_test_cpus()
+    generator = torch.Generator().manual_seed(20260818)
+    owner_w13 = torch.randn(4, 6, 8, 4, generator=generator)
+    owner_w2 = torch.randn(4, 2, 12, 4, generator=generator)
+    tp_w13 = torch.randn(2, 4, 3, 8, 4, generator=generator)
+    tp_w2 = torch.randn(2, 4, 2, 6, 4, generator=generator)
+    sources = (owner_w13, owner_w2, tp_w13, tp_w2)
+
+    relocated = torch.ops._C_ascend.cpu_moe_rehome_prepacked_weights_numa(
+        *sources, cpu_ids, node_offsets
+    )
+
+    assert len(relocated) == len(sources)
+    for source, actual in zip(sources, relocated, strict=True):
+        torch.testing.assert_close(actual, source)
+        assert actual.is_contiguous()
+        assert actual.data_ptr() != source.data_ptr()
+
+
+def test_rehome_prepacked_weights_rejects_wrong_tp_node_count() -> None:
+    _require_numa_tp_extension()
+    cpu_ids, node_offsets, _ = _available_test_cpus()
+
+    with pytest.raises(RuntimeError, match="leading dimension"):
+        torch.ops._C_ascend.cpu_moe_rehome_prepacked_weights_numa(
+            torch.empty(4, 6, 8, 4),
+            torch.empty(4, 2, 12, 4),
+            torch.empty(1, 4, 3, 8, 4),
+            torch.empty(1, 4, 2, 6, 4),
+            cpu_ids,
+            node_offsets,
+        )
 
 
 def test_numa_tp_pack_preserves_intermediate_shards_and_zero_padding() -> None:

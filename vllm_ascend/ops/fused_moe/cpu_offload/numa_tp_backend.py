@@ -8,7 +8,10 @@
 
 from __future__ import annotations
 
+import time
+
 import torch
+from vllm.logger import logger
 
 from vllm_ascend.ops.fused_moe.cpu_offload.backend_metrics import (
     BACKEND_TIMING_NAMES,
@@ -48,6 +51,7 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
             name
             for name in (
                 "cpu_moe_pack_weights_numa_tp",
+                "cpu_moe_rehome_prepacked_weights_numa",
                 "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
             )
             if not hasattr(torch.ops._C_ascend, name)
@@ -97,20 +101,38 @@ class PackedNumaTpCpuMoEBackend(PackedNumaCpuMoEBackend):
         intermediate_size: int,
         source_model_path: str,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Map both runtime layouts without running either packing kernel."""
-        owner_w13, owner_w2, self._tp_w13, self._tp_w2 = (
-            load_packed_expert_layer(
-                sidecar_path,
-                layer_index,
-                expected_num_experts=num_experts,
-                expected_hidden_size=hidden_size,
-                expected_intermediate_size=intermediate_size,
-                expected_numa_node_count=self.topology.node_count,
-                source_model_path=source_model_path,
-            )
+        """Load packed sources and establish process-local NUMA placement."""
+        mapped_weights = load_packed_expert_layer(
+            sidecar_path,
+            layer_index,
+            expected_num_experts=num_experts,
+            expected_hidden_size=hidden_size,
+            expected_intermediate_size=intermediate_size,
+            expected_numa_node_count=self.topology.node_count,
+            source_model_path=source_model_path,
         )
         cpu_ids = list(self.topology.cpu_ids)
         node_offsets = list(self.topology.node_offsets)
+        relocation_started = time.perf_counter()
+        owner_w13, owner_w2, self._tp_w13, self._tp_w2 = (
+            torch.ops._C_ascend.cpu_moe_rehome_prepacked_weights_numa(
+                *mapped_weights, cpu_ids, node_offsets
+            )
+        )
+        relocation_seconds = time.perf_counter() - relocation_started
+        relocated_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in (owner_w13, owner_w2, self._tp_w13, self._tp_w2)
+        )
+        logger.info(
+            "CPU MoE layer %d restored %.2f GiB of prepacked weights to "
+            "%d NUMA nodes in %.3f seconds (%.2f GiB/s)",
+            layer_index,
+            relocated_bytes / 2**30,
+            self.topology.node_count,
+            relocation_seconds,
+            relocated_bytes / max(relocation_seconds, 1e-9) / 2**30,
+        )
         executor_stats = (
             torch.ops._C_ascend.cpu_moe_init_persistent_numa_executor(
                 owner_w13, cpu_ids, node_offsets

@@ -146,11 +146,20 @@ export VLLM_ASCEND_CPU_MOE_PACKED_WEIGHTS_PATH=\
 ```
 
 Only `packed_numa_tp` accepts this variable. Each layer maps its four validated
-safetensors tensors directly and skips both online packing operators. The
-source checkpoint fingerprint, model dimensions, dtype, kernel layout version,
-and runtime NUMA node count must all match. This first version does not bypass
-the original vLLM checkpoint loader; it removes post-load packing, not all
-model-loading I/O.
+safetensors tensors as read-only sources and skips both online packing
+operators. Persistent topology-bound workers then copy the already-packed
+owner-EP and NUMA-TP shards into anonymous runtime memory. These first writes
+recreate physical NUMA placement for the current process; NUMA page ownership
+cannot be persisted in the artifact itself. The source checkpoint fingerprint,
+model dimensions, dtype, kernel layout version, and runtime NUMA node count
+must all match.
+
+The engine logs bytes, elapsed time, and copy bandwidth for every relocated
+layer. This adds one sequential startup copy and a transient source/destination
+memory peak, but it does not transpose or repack weights. The owner copy places
+each complete expert on its Prefill owner node, while the NUMA-TP copy places
+each Decode shard on the node represented by its leading index. This version
+still does not bypass the original vLLM checkpoint loader.
 
 If the model is not present yet, download it from ModelScope with the workspace
 helper. It uses a separate Python environment under `/workspace/lyt/.venvs`, so

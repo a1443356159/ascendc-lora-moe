@@ -7,9 +7,10 @@
 - Prefill使用owner-EP布局`[E,N/4,K,4]`；
 - Decode使用按NUMA切分intermediate维的node-major NUMA-TP布局。
 
-离线packed sidecar将这两套结果一次生成、逐层持久化。运行时直接映射四个
-safetensors张量，不再调用`cpu_moe_pack_weight_numa`或
-`cpu_moe_pack_weights_numa_tp`。
+离线packed sidecar将这两套结果一次生成、逐层持久化。运行时将四个safetensors张量作为
+只读源映射，不再调用`cpu_moe_pack_weight_numa`或
+`cpu_moe_pack_weights_numa_tp`；随后由persistent NUMA worker把已pack数据复制到匿名运行时
+内存，以重新建立当前进程的物理NUMA placement。
 
 第一版只消除post-load packing。vLLM仍会先执行正常checkpoint加载，然后在
 `process_weights_after_loading()`中替换CPU expert参数；跳过原始BF16 expert加载属于后续
@@ -87,11 +88,17 @@ export VLLM_ASCEND_CPU_MOE_THREADS=24
 与`CPUSET + THREADS`解析出的拓扑一致。不要同时设置FP32 sidecar和packed sidecar变量；
 配置会将其视为歧义并拒绝启动。
 
+每层加载会打印重落页的数据量、耗时和复制带宽。Prefill的owner-EP布局按
+`expert_id % node_count`放置完整expert；Decode的NUMA-TP布局按首维node shard放置。
+两者均由后续执行这些数据的同一组绑核worker完成首次写入。磁盘文件只保存逻辑布局，不能
+保存跨进程有效的物理NUMA页归属，因此这次启动期复制不能在离线转换阶段省略。
+
 ## 性能与内存边界
 
-- 两套布局都为FP32，磁盘和运行时虚拟地址空间约为单份FP32 sidecar的两倍；
-- safetensors映射避免重新转置和复制，但冷文件页仍需要由磁盘读入；
-- 启动profile会触碰路由命中的expert页，首次请求仍可能承担尚未触碰页面的major fault；
+- 两套布局都为FP32，磁盘与最终匿名运行时权重分别约为单份FP32 sidecar的两倍；
+- 重落页阶段同时持有只读文件映射和匿名目标，峰值RSS/page cache可能接近最终权重的两倍；
+- safetensors映射避免重新转置和重新pack，但启动时仍需完成一次顺序复制；
+- 重落页会触碰全部运行时权重，首次请求不再承担未触碰expert目标页的缺页放置；
 - warm page cache重启收益应明显高于冷启动；
 - 本特性不改变Prefill/Decode kernel、调度和数值精度。
 

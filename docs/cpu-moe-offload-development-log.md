@@ -32,7 +32,8 @@
 | `feature/cpu-moe-numa-parallel` | `46af7196` | 跨 NUMA expert 分片与 NUMA 内 cooperative kernel | 已集成到 persistent 分支里程碑 |
 | `feature/cpu-moe-persistent-numa-pool` | `c83e3d45` | 持久 NUMA executor、Prefill scaling/replay 与动态队列 | 已提交 |
 | `feature/cpu-moe-kt-task-scheduler` | `c83e3d45` | KT 风格 Prefill 分阶段投影任务调度 | `THIS COMMIT` |
-| `fix/cpu-moe-preserve-numa-affinity` | `0eba9f77` | 修复Ascend自动绑核覆盖CPU MoE跨NUMA worker与权重placement | `WORKTREE` |
+| `fix/cpu-moe-preserve-numa-affinity` | `1cbe8181` | 修复Ascend自动绑核覆盖CPU MoE跨NUMA worker与权重placement | 已提交 |
+| `fix/cpu-moe-numa-local-packed-load` | `1cbe8181` | 离线packed权重启动时按执行拓扑重建物理NUMA placement | `THIS COMMIT` |
 
 ## `origin/baseline-v0.22.1rc1`
 
@@ -1336,7 +1337,7 @@ CPU微基准验证低优先级`SCHED_RR`或真正独占cpuset能否保护固定D
 
 ## `fix/cpu-moe-preserve-numa-affinity`
 
-### `WORKTREE` — `fix(moe): preserve NUMA workers during Ascend CPU binding`
+### `1cbe8181` — `fix(moe): preserve NUMA workers during Ascend CPU binding`
 
 目标：修复完整vLLM启动末期的Ascend CPU binding通过`taskset -acp`覆盖全部persistent
 CPU MoE worker亲和性，并通过整进程`migratepages`潜在破坏NUMA expert权重placement的问题。
@@ -1397,3 +1398,51 @@ affinity mismatch为0，worker CPU union与配置拓扑一致；确认后再重�
 packed sidecar在同一个engine中依次执行128/2048/4096 token曲线，每个输入独立预热并重复
 测量，避免为仅改变输入长度额外加载三次模型。worker参数构造同时补齐新profile trace字段，
 并确保`packed_numa_tp`继承显式CPUSET。新增driver单元测试覆盖单engine矩阵和worker参数。
+
+## `fix/cpu-moe-numa-local-packed-load`
+
+### `THIS COMMIT` — `fix(moe): restore NUMA locality for packed weights`
+
+目标：修复离线packed sidecar只保存逻辑node维度、运行时却把safetensors文件映射直接用于
+计算，导致物理页由page cache和首次缺页线程决定的问题。此前独立7-NUMA Decode shape测试
+显示正确local placement约`133.06 GB/s`，集中在一个NUMA时约`34.24 GB/s`；完整vLLM在
+`20260818T100923Z-p0-in128-out16-r1`约为`38.03 GB/s`，与集中放置对照高度一致。
+
+主要变化：
+
+- 新增`cpu_moe_rehome_prepacked_weights_numa`扩展op，把四个只读file-backed packed tensor
+  复制到新的匿名CPU tensor；目标页在复制前执行`MADV_DONTNEED`，确保后续写入承担
+  first-touch；
+- 复制完全复用persistent NUMA executor和同一份`CpuMoENumaTopology`。owner-EP布局按
+  `expert_id % node_count`由Prefill owner节点写入；NUMA-TP布局按首维node shard由对应
+  Decode节点写入；
+- 每个节点内的固定worker均分连续数据，复制完成前调用同步返回；不重新转置、不重新pack、
+  不修改数值格式；
+- 离线加载不再把safetensors映射直接装入layer，而是把它仅作为源，layer最终持有匿名
+  NUMA-local owner权重，backend持有匿名NUMA-local TP权重；
+- 启动日志逐层记录重落页GiB、耗时和有效GiB/s，避免大模型启动复制表现为无进度卡住；
+- 文档明确磁盘artifact不能持久化物理NUMA页归属，以及启动顺序复制和临时内存峰值的代价。
+
+CPU-only验证：
+
+```text
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -m pytest -q \
+  tests/ut/ops/fused_moe/cpu_offload \
+  tests/ut/benchmarks/test_cpu_moe_profile_common.py \
+  tests/ut/benchmarks/test_cpu_moe_prefill_curve_driver.py \
+  tests/ut/device_allocator/test_cpu_binding.py
+结果：209 passed，12 skipped，14 warnings
+
+torch_binding.cpp：g++ -std=c++17 -fopenmp -Wall -Wextra -Werror \
+  -fsyntax-only通过
+Python compileall：通过
+git diff --check：通过
+```
+
+12个skip包含等待新op重编后的扩展数值测试；14个warning均为环境既有TorchScript弃用提示。
+遵照仓库约束，没有重编optional CPU extension，没有启动模型或NPU测试。已知代价是加载时
+同时持有file-backed源和匿名目标，峰值RSS/page cache可能接近最终packed权重的两倍；每个
+大分片边界处最多有极少数allocator非整页边界不能由`MADV_DONTNEED`重新first-touch，对
+Qwen3-VL实际数GB级分片可忽略。下一步由用户重编扩展后先跑扩展正确性测试，再用相同
+CPUSET重跑Decode profile，核对worker affinity mismatch为0、逐层重落页日志和Decode GEMV
+聚合带宽是否脱离此前约`38 GB/s`的集中放置水平。

@@ -7,6 +7,7 @@
 
 #include "numa_utils.h"
 #include "packed_gemm.h"
+#include "persistent_numa_pool.h"
 
 #include <ATen/ATen.h>
 #include <omp.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <tuple>
 #include <vector>
 
@@ -31,6 +33,17 @@ void CheckCpuFloatContiguous(const at::Tensor& tensor, const char* name) {
 void CheckThreads(int64_t threads) {
   TORCH_CHECK(threads > 0, "threads must be positive, got ", threads);
   TORCH_CHECK(threads <= 256, "threads must not exceed 256, got ", threads);
+}
+
+void CopyContiguousPartition(const float* source, float* destination,
+                             int64_t elements, int partition,
+                             int partitions) {
+  const int64_t begin = elements * partition / partitions;
+  const int64_t end = elements * (partition + 1) / partitions;
+  if (end > begin) {
+    std::memcpy(destination + begin, source + begin,
+                static_cast<std::size_t>(end - begin) * sizeof(float));
+  }
 }
 
 }  // namespace
@@ -311,6 +324,118 @@ std::tuple<at::Tensor, at::Tensor> PackWeightsNumaTp(
   return {packed_w13, packed_w2};
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+RehomePrepackedWeightsNuma(const at::Tensor& owner_w13,
+                           const at::Tensor& owner_w2,
+                           const at::Tensor& numa_tp_w13,
+                           const at::Tensor& numa_tp_w2,
+                           at::IntArrayRef cpu_ids,
+                           at::IntArrayRef node_offsets) {
+  CheckCpuFloatContiguous(owner_w13, "owner_w13");
+  CheckCpuFloatContiguous(owner_w2, "owner_w2");
+  CheckCpuFloatContiguous(numa_tp_w13, "numa_tp_w13");
+  CheckCpuFloatContiguous(numa_tp_w2, "numa_tp_w2");
+  TORCH_CHECK(owner_w13.dim() == 4 && owner_w2.dim() == 4,
+              "owner weights must have packed [E,N/4,K,4] shapes");
+  TORCH_CHECK(numa_tp_w13.dim() == 5 && numa_tp_w2.dim() == 5,
+              "NUMA-TP weights must have packed [nodes,E,N/4,K,4] "
+              "shapes");
+  TORCH_CHECK(owner_w13.size(0) > 0 &&
+                  owner_w2.size(0) == owner_w13.size(0),
+              "owner weights must have the same positive expert count");
+  TORCH_CHECK(numa_tp_w13.size(1) == owner_w13.size(0) &&
+                  numa_tp_w2.size(1) == owner_w13.size(0),
+              "NUMA-TP and owner weights must have the same expert count");
+  TORCH_CHECK(owner_w13.size(-1) == qwen3_moe_gemm::kOutputBlock &&
+                  owner_w2.size(-1) == qwen3_moe_gemm::kOutputBlock &&
+                  numa_tp_w13.size(-1) == qwen3_moe_gemm::kOutputBlock &&
+                  numa_tp_w2.size(-1) == qwen3_moe_gemm::kOutputBlock,
+              "prepacked weight vector width must be four");
+
+  const NumaThreadTopology topology =
+      BuildNumaThreadTopology(cpu_ids.vec(), node_offsets.vec());
+  TORCH_CHECK(numa_tp_w13.size(0) == topology.NodeCount() &&
+                  numa_tp_w2.size(0) == topology.NodeCount(),
+              "NUMA-TP leading dimension must match runtime node count");
+
+  // Safetensors supplies file-backed source mappings.  Allocate anonymous
+  // runtime tensors and discard any reusable allocator pages before the
+  // topology-bound workers write them.  The writes below are the first touch
+  // which establishes deterministic physical NUMA placement for this process.
+  at::Tensor local_owner_w13 =
+      at::empty(owner_w13.sizes(), owner_w13.options());
+  at::Tensor local_owner_w2 = at::empty(owner_w2.sizes(), owner_w2.options());
+  at::Tensor local_numa_tp_w13 =
+      at::empty(numa_tp_w13.sizes(), numa_tp_w13.options());
+  at::Tensor local_numa_tp_w2 =
+      at::empty(numa_tp_w2.sizes(), numa_tp_w2.options());
+  DropPagesForFirstTouch(local_owner_w13.data_ptr(),
+                         local_owner_w13.nbytes());
+  DropPagesForFirstTouch(local_owner_w2.data_ptr(), local_owner_w2.nbytes());
+  DropPagesForFirstTouch(local_numa_tp_w13.data_ptr(),
+                         local_numa_tp_w13.nbytes());
+  DropPagesForFirstTouch(local_numa_tp_w2.data_ptr(),
+                         local_numa_tp_w2.nbytes());
+
+  const int64_t experts = owner_w13.size(0);
+  const int64_t owner_w13_expert_elements = owner_w13.numel() / experts;
+  const int64_t owner_w2_expert_elements = owner_w2.numel() / experts;
+  const int64_t tp_w13_node_elements =
+      numa_tp_w13.numel() / topology.NodeCount();
+  const int64_t tp_w2_node_elements =
+      numa_tp_w2.numel() / topology.NodeCount();
+  const float* owner_w13_source = owner_w13.data_ptr<float>();
+  const float* owner_w2_source = owner_w2.data_ptr<float>();
+  const float* tp_w13_source = numa_tp_w13.data_ptr<float>();
+  const float* tp_w2_source = numa_tp_w2.data_ptr<float>();
+  float* owner_w13_destination = local_owner_w13.data_ptr<float>();
+  float* owner_w2_destination = local_owner_w2.data_ptr<float>();
+  float* tp_w13_destination = local_numa_tp_w13.data_ptr<float>();
+  float* tp_w2_destination = local_numa_tp_w2.data_ptr<float>();
+
+  PersistentNumaExecutor& executor = GetPersistentNumaExecutor(topology);
+  std::vector<int> active_threads_per_node(topology.NodeCount());
+  for (int node = 0; node < topology.NodeCount(); ++node) {
+    active_threads_per_node[node] = topology.NodeThreads(node);
+  }
+  executor.Run(active_threads_per_node, [&](int worker) {
+    const int node = topology.thread_nodes[worker];
+    const int local_rank = topology.thread_local_ranks[worker];
+    const int node_threads = topology.NodeThreads(node);
+
+    // Prefill owner-EP uses expert % node_count as its ownership rule.  Every
+    // expert is first-written only by workers from the NUMA node which will
+    // later execute it.
+    for (int64_t expert = node; expert < experts;
+         expert += topology.NodeCount()) {
+      const int64_t w13_offset = expert * owner_w13_expert_elements;
+      CopyContiguousPartition(
+          owner_w13_source + w13_offset,
+          owner_w13_destination + w13_offset, owner_w13_expert_elements,
+          local_rank, node_threads);
+      const int64_t w2_offset = expert * owner_w2_expert_elements;
+      CopyContiguousPartition(owner_w2_source + w2_offset,
+                              owner_w2_destination + w2_offset,
+                              owner_w2_expert_elements, local_rank,
+                              node_threads);
+    }
+
+    // Decode NUMA-TP stores one complete intermediate shard per leading node
+    // index.  Only that node's workers write the corresponding runtime shard.
+    const int64_t tp_w13_offset = node * tp_w13_node_elements;
+    CopyContiguousPartition(tp_w13_source + tp_w13_offset,
+                            tp_w13_destination + tp_w13_offset,
+                            tp_w13_node_elements, local_rank, node_threads);
+    const int64_t tp_w2_offset = node * tp_w2_node_elements;
+    CopyContiguousPartition(tp_w2_source + tp_w2_offset,
+                            tp_w2_destination + tp_w2_offset,
+                            tp_w2_node_elements, local_rank, node_threads);
+  });
+
+  return {local_owner_w13, local_owner_w2, local_numa_tp_w13,
+          local_numa_tp_w2};
+}
+
 at::Tensor PackedGemm(const at::Tensor& input,
                       const at::Tensor& packed_weight, int64_t threads) {
   CheckCpuFloatContiguous(input, "input");
@@ -356,6 +481,10 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
       "cpu_moe_pack_weights_numa_tp(Tensor w13_weight, Tensor w2_weight, "
       "int[] cpu_ids, int[] node_offsets) -> (Tensor, Tensor)");
   ops.def(
+      "cpu_moe_rehome_prepacked_weights_numa(Tensor owner_w13, Tensor "
+      "owner_w2, Tensor numa_tp_w13, Tensor numa_tp_w2, int[] cpu_ids, "
+      "int[] node_offsets) -> (Tensor, Tensor, Tensor, Tensor)");
+  ops.def(
       "cpu_moe_packed_gemm(Tensor input, Tensor packed_weight, int threads=1) "
       "-> Tensor");
 }
@@ -366,6 +495,8 @@ TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
            &vllm_ascend::cpu_moe::PackWeightNuma);
   ops.impl("cpu_moe_pack_weights_numa_tp",
            &vllm_ascend::cpu_moe::PackWeightsNumaTp);
+  ops.impl("cpu_moe_rehome_prepacked_weights_numa",
+           &vllm_ascend::cpu_moe::RehomePrepackedWeightsNuma);
   ops.impl("cpu_moe_packed_gemm", &vllm_ascend::cpu_moe::PackedGemm);
 }
 
