@@ -70,7 +70,7 @@ Prefill keeps the existing aggregate profile.
 The operator ABI is now:
 
 ```text
-cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace
+cpu_moe_packed_forward_numa_tp_decode_vectorized_reduce
 ```
 
 The optional CPU MoE extension must be rebuilt once:

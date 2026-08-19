@@ -89,7 +89,7 @@ def _cpu_moe_offload_numa_tp(
     )
     if int(hidden_cpu.shape[0]) == 1:
         output_cpu, _, _ = (
-            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace(
+            torch.ops._C_ascend.cpu_moe_packed_forward_numa_tp_decode_vectorized_reduce(
                 hidden_cpu.contiguous(),
                 ids_cpu.contiguous(),
                 weights_cpu.contiguous(),

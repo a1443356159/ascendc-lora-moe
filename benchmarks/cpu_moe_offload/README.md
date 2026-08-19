@@ -481,6 +481,24 @@ model, CPU set, thread count, input/output lengths, and repeats identical for
 the baseline comparison. Detailed architecture, limitations, and acceptance
 criteria are in `docs/cpu-moe-numa-tp-implementation.md`.
 
+#### Decode weighted-reduction microbenchmark
+
+The standalone benchmark compares the previous column-major scalar reduction
+with the production row-major NEON helper. Its defaults reproduce the
+Qwen3-VL-30B-A3B Decode shape: 7 NUMA shards, Top-K 8 and hidden size 2048.
+
+```bash
+g++ -O3 -march=native -std=c++17 \
+  -I csrc/cpu_moe \
+  benchmarks/cpu_moe_offload/benchmark_weighted_reduction.cpp \
+  -o /tmp/cpu_moe_weighted_reduction_benchmark
+taskset -c 0 /tmp/cpu_moe_weighted_reduction_benchmark
+```
+
+The benchmark exits non-zero unless the optimized and reference FP32 outputs
+are exactly equal. It isolates memory access and vectorization only; use the
+full detailed profile's `weighted_reduction` field for end-to-end acceptance.
+
 The lightweight Decode experiment additionally accepts:
 
 ```text

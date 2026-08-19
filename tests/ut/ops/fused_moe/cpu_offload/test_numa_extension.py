@@ -86,7 +86,7 @@ def _require_numa_tp_extension() -> None:
             "cpu_moe_pack_weights_numa_tp",
             "cpu_moe_strict_rehome_prepacked_weights_numa",
             "cpu_moe_sample_tensor_numa_nodes",
-            "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
+            "cpu_moe_packed_forward_numa_tp_decode_vectorized_reduce",
         )
         if not hasattr(torch.ops._C_ascend, name)
     ]

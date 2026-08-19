@@ -8,6 +8,7 @@
 #include "numa_utils.h"
 #include "packed_gemm.h"
 #include "persistent_numa_pool.h"
+#include "weighted_reduction.h"
 
 #include <ATen/ATen.h>
 #include <c10/util/BFloat16.h>
@@ -431,21 +432,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
       if (collect_worker_trace) {
         trace_row[kTraceReductionBeginNs] = reduction_started;
       }
-      for (int column = 0; column < hidden; ++column) {
-        float sum = 0.0F;
-        for (int node_index = 0; node_index < nodes; ++node_index) {
-          for (int slot = 0; slot < topk; ++slot) {
-            sum += partial_ptr[
-                       (static_cast<std::size_t>(node_index) * topk + slot) *
-                           hidden +
-                       column] *
-                   routing_weights[slot];
-          }
-        }
-        if (hidden_states.scalar_type() == at::kFloat) {
-          output.data_ptr<float>()[column] = sum;
-        } else {
-          output.data_ptr<c10::BFloat16>()[column] = c10::BFloat16(sum);
+      // W13 no longer reads input_ptr after all nodes publish W2 completion,
+      // so BF16 output can reuse that FP32 row as its reduction accumulator.
+      // FP32 output accumulates directly into its final storage.
+      float* reduction_output = hidden_states.scalar_type() == at::kFloat
+                                    ? output.data_ptr<float>()
+                                    : input_ptr;
+      WeightedReducePartials(partial_ptr, routing_weights, reduction_output,
+                             nodes, topk, hidden);
+      if (hidden_states.scalar_type() == at::kBFloat16) {
+        c10::BFloat16* output_ptr = output.data_ptr<c10::BFloat16>();
+        for (int column = 0; column < hidden; ++column) {
+          output_ptr[column] = c10::BFloat16(reduction_output[column]);
         }
       }
       reduction_ns = NowNs() - reduction_started;
@@ -514,7 +512,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> PackedNumaTpDecodeFusedMoE(
 
 TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
   ops.def(
-      "cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace(Tensor "
+      "cpu_moe_packed_forward_numa_tp_decode_vectorized_reduce(Tensor "
       "hidden_states, "
       "Tensor topk_ids, Tensor topk_weights, Tensor packed_w13, "
       "Tensor packed_w2, int[] cpu_ids, int[] node_offsets, "
@@ -524,6 +522,6 @@ TORCH_LIBRARY_FRAGMENT(_C_ascend, ops) {
 }
 
 TORCH_LIBRARY_IMPL(_C_ascend, CPU, ops) {
-  ops.impl("cpu_moe_packed_forward_numa_tp_decode_last_arriver_sched_trace",
+  ops.impl("cpu_moe_packed_forward_numa_tp_decode_vectorized_reduce",
            &vllm_ascend::cpu_moe::PackedNumaTpDecodeFusedMoE);
 }

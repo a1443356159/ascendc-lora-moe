@@ -1815,3 +1815,55 @@ MoE回归`133 passed`；profile/prefill报告回归`9 passed`；Python `py_compi
 已知风险：提高active team可能暴露已记录的EngineCore/NUMA5 affinity重叠；本分支暂不混入
 亲和性修复。下一步在同一NPU和CPUSET下对比每node 4/8/12/14线程，选择端到端ITL而非单个
 GEMV最高带宽作为默认值。
+
+## `perf/cpu-moe-vectorized-reduction`
+
+### `THIS COMMIT` — `perf(moe): vectorize NUMA Decode reduction`
+
+目标：优化严格NUMA-TP Decode最后一个worker执行的weighted reduction。当前
+compile+detailed基线`20260819T015106Z-p0-in128-out32-r3/run-03`中，该阶段约为
+`13.25 ms/token`（约`0.276 ms/layer`）；旧实现对每个hidden column依次跨越
+`7 NUMA × 8 routed slots`的56个相隔2048-float的partial row，既维持56条离散内存流，又没有
+显式向量化。
+
+主要变化：
+
+- 新增共享`WeightedReducePartials` helper，按`(NUMA, routed slot)`顺序连续扫描完整partial
+  row，并以4组128-bit NEON FMA处理16个hidden column；非AArch64及尾部维度保留标量路径；
+- 每个输出column仍严格按照node-major、slot-major顺序累加，不改变FP32计算次序；BF16只在
+  FP32归约完成后转换一次；
+- FP32输出直接作为累加buffer；BF16复用W2全部完成后已不再读取的`input_float`空间，未新增
+  allocation、线程、barrier或跨NUMA同步；
+- extension ABI更新为`cpu_moe_packed_forward_numa_tp_decode_vectorized_reduce`，使未重编的
+  旧二进制明确报缺少operator，而不是静默继续运行旧归约；
+- 新增独立benchmark，直接include生产helper，对比旧column-major reference，并要求FP32结果
+  exact equal；README记录编译和运行方式。
+
+CPU-only验证：
+
+```text
+Qwen3 Decode shape (nodes=7, topk=8, hidden=2048, CPU0)：
+  reference 197.633 us，optimized 24.364 us，8.112x，max_error=0
+非16倍数tail shape (hidden=2051)：
+  reference 182.573 us，optimized 29.208 us，6.251x，max_error=0
+benchmark以-Wall -Wextra -Werror编译：通过
+numa_tp_fused_moe.cpp以-Wall -Wextra -Werror -fsyntax-only：通过
+相关Python文件py_compile：通过
+配置及NUMA topology CPU-only pytest：75 passed，14 warnings
+git diff --check：通过
+```
+
+14个warning均为环境既有TorchScript弃用提示。当前环境没有`clang-format`，因此未运行该
+工具。microbenchmark只隔离访问顺序和NEON，不能把8.1倍直接解释为端到端提升。
+
+用户重编extension后的NPU 6真实`compile+detailed`结果位于
+`20260819T040430Z-p0-in128-out32-r3`。三轮Decode稳定为`7.269--7.291 tok/s`；相对同配置旧
+实现的三轮中位数，weighted reduction从`13.25`降至`5.36 ms/token`，降低59.5%、加速
+2.47倍；CPU backend从`47.79`降至`38.36 ms/token`，MoE从`89.86`降至
+`72.52 ms/token`，ITL从`164.90`降至`137.43 ms`，吞吐从`6.064`提高到
+`7.276 tok/s`。Prefill backend中位数约`701.1 -> 697.1 ms`，未观察到回退。
+
+真实加速低于local microbenchmark，符合最后一个worker仍需跨7个NUMA读取partial row的预期。
+当前Decode backend中W13/W2/reduction约为`21.09/10.00/5.36 ms/token`。下一步先用
+`compile+profile-off`确认无observer实际速度；算子侧另起分支尝试让W2任务按routing weight
+生成node-local partial，将最终跨NUMA归约从56行缩减到7行。
