@@ -32,6 +32,14 @@ def _parse_boolean_flag(name: str, default: str) -> bool:
         raise ValueError(f"{name} must be 0 or 1, got {value!r}")
     return value == "1"
 
+
+def _parse_choice_flag(name: str, default: str, choices: tuple[str, ...]) -> str:
+    value = os.getenv(name, default).lower()
+    if value not in choices:
+        choices_text = ", ".join(choices)
+        raise ValueError(f"{name} must be one of {choices_text}, got {value!r}")
+    return value
+
 # begin-env-vars-definition
 
 env_variables: dict[str, Callable[[], Any]] = {
@@ -97,6 +105,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # 1: only quant case enable nz;
     # 2: enable nz as long as possible.
     "VLLM_ASCEND_ENABLE_NZ": lambda: int(os.getenv("VLLM_ASCEND_ENABLE_NZ", 1)),
+    # Dense Multi-LoRA compute backend. Valid values are auto, grouped, and
+    # legacy. "auto" enables only shapes in the offline benchmark dispatch
+    # table, "grouped" forces Ascend grouped matmul for supported shapes, and
+    # "legacy" retains BGMV/SGMV. Default: auto. Non-sensitive and read once
+    # when the Punica wrapper is constructed.
+    "VLLM_ASCEND_LORA_KERNEL": lambda: _parse_choice_flag(
+        "VLLM_ASCEND_LORA_KERNEL", "auto", ("auto", "grouped", "legacy")
+    ),
     # Whether to anbale dynamic EPLB
     "DYNAMIC_EPLB": lambda: os.getenv("DYNAMIC_EPLB", "false").lower(),
     # Whether to enable fused MC2 (`dispatch_gmm_combine_decode` / `dispatch_ffn_combine`).

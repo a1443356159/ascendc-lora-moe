@@ -15,6 +15,72 @@
 
 import torch
 
+from vllm_ascend.lora.grouped_lora import lora_expand, lora_shrink
+
+__all__ = [
+    "bgmv_expand",
+    "bgmv_expand_slice",
+    "bgmv_shrink",
+    "fused_bgmv_expand3",
+    "fused_bgmv_shrink3",
+    "lora_expand",
+    "lora_shrink",
+    "sgmv_expand",
+    "sgmv_expand_slice",
+    "sgmv_shrink",
+]
+
+
+def _pad_three(weights: list[torch.Tensor] | tuple[torch.Tensor, ...]):
+    if not 1 <= len(weights) <= 3:
+        raise ValueError("fused BGMV supports one to three slices")
+    padded = list(weights)
+    padded.extend([padded[0]] * (3 - len(padded)))
+    return padded
+
+
+def fused_bgmv_shrink3(
+    inputs: torch.Tensor,
+    weights: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    output_tensor: torch.Tensor,
+    lora_indices_tensor: torch.Tensor,
+    scaling: float = 1.0,
+):
+    weight0, weight1, weight2 = _pad_three(weights)
+    return torch.ops._C_ascend.fused_bgmv_shrink3(
+        inputs,
+        weight0,
+        weight1,
+        weight2,
+        lora_indices_tensor,
+        output_tensor,
+        len(weights),
+        scaling,
+    )
+
+
+def fused_bgmv_expand3(
+    inputs: torch.Tensor,
+    weights: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    output_tensor: torch.Tensor,
+    lora_indices_tensor: torch.Tensor,
+    output_slices: list[int] | tuple[int, ...],
+    offset_start: int = 0,
+    add_inputs: bool = True,
+):
+    weight0, weight1, weight2 = _pad_three(weights)
+    return torch.ops._C_ascend.fused_bgmv_expand3(
+        inputs,
+        weight0,
+        weight1,
+        weight2,
+        lora_indices_tensor,
+        output_tensor,
+        list(output_slices),
+        offset_start,
+        add_inputs,
+    )
+
 
 def bgmv_shrink(
     inputs: torch.Tensor,

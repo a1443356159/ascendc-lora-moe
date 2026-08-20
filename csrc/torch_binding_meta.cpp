@@ -58,6 +58,18 @@ at::Tensor bgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &indic
     return y_out;
 }
 
+void fused_bgmv_shrink3_meta(
+    at::Tensor &x, at::Tensor &weight0, at::Tensor &weight1,
+    at::Tensor &weight2, at::Tensor &indices, at::Tensor &output,
+    int64_t num_slices, double scale) {
+}
+
+void fused_bgmv_expand3_meta(
+    at::Tensor &x, at::Tensor &weight0, at::Tensor &weight1,
+    at::Tensor &weight2, at::Tensor &indices, at::Tensor &output,
+    at::IntArrayRef output_slices, int64_t offset_start, bool add_inputs) {
+}
+
 at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
                         at::Tensor &y, int64_t slice_offset, int64_t slice_size) {
     at::Tensor y_out = at::empty_like(y);
@@ -1661,6 +1673,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("get_masked_input_and_mask", &vllm_ascend::meta::get_masked_input_and_mask_meta);
     // Bgmv expand
     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
+    ops.impl("fused_bgmv_shrink3", &vllm_ascend::meta::fused_bgmv_shrink3_meta);
+    ops.impl("fused_bgmv_expand3", &vllm_ascend::meta::fused_bgmv_expand3_meta);
     // Sgmv expand
     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
     // MLA preprocess

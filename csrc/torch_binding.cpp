@@ -503,6 +503,121 @@ at::Tensor bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, a
     return y_out;
 }
 
+void fused_bgmv_shrink3(at::Tensor &x, at::Tensor &weight0,
+                        at::Tensor &weight1, at::Tensor &weight2,
+                        at::Tensor &indices, at::Tensor &output,
+                        int64_t num_slices, double scale)
+{
+    at::ScalarType scalar_type = x.scalar_type();
+    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16,
+                "fused_bgmv_shrink3 only supports FP16 and BF16");
+    TORCH_CHECK(x.dim() == 2 && output.dim() == 3,
+                "x and output must be [M,K] and [S,M,R]");
+    TORCH_CHECK(num_slices >= 1 && num_slices <= 3,
+                "fused_bgmv_shrink3 supports one to three slices");
+    TORCH_CHECK(output.size(0) >= num_slices && output.size(1) == x.size(0),
+                "output shape does not match x or num_slices");
+    TORCH_CHECK(indices.dim() == 1 && indices.size(0) == x.size(0),
+                "indices must have one entry per token");
+    TORCH_CHECK(x.size(1) <= 11776 && x.size(1) % 16 == 0,
+                "fused vector shrink requires aligned K <= 11776");
+    TORCH_CHECK(output.size(2) == 32,
+                "fused vector shrink currently supports rank 32");
+
+    int batch_size = x.size(0);
+    int indices_size = indices.size(0);
+    int input_hidden_dim = x.size(1);
+    int lora_rank = output.size(2);
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("fused_bgmv_shrink3");
+    cmd.SetCustomHandler([scalar_type, stream, x_ptr = x.data_ptr(),
+                          weight0_ptr = weight0.data_ptr(),
+                          weight1_ptr = weight1.data_ptr(),
+                          weight2_ptr = weight2.data_ptr(),
+                          indices_ptr = indices.data_ptr(), indices_size,
+                          output_ptr = output.data_ptr(), batch_size,
+                          input_hidden_dim, lora_rank, num_slices,
+                          scale_f = static_cast<float>(scale)]() -> int {
+        auto dtype = get_dtype_from_torch(scalar_type);
+        int device_id = 0;
+        int64_t aiv_num = 0;
+        TORCH_CHECK(aclGetDeviceCapability(device_id,
+                    ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
+        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
+        fused_bgmv_shrink3_impl(
+            dtype, stream, x_ptr, weight0_ptr, weight1_ptr, weight2_ptr,
+            indices_ptr, indices_size, output_ptr, batch_size,
+            num_tokens_per_core, input_hidden_dim, lora_rank, num_slices,
+            scale_f);
+        return 0;
+    });
+    cmd.Run();
+}
+
+void fused_bgmv_expand3(at::Tensor &x, at::Tensor &weight0,
+                        at::Tensor &weight1, at::Tensor &weight2,
+                        at::Tensor &indices, at::Tensor &output,
+                        at::IntArrayRef output_slices,
+                        int64_t offset_start, bool add_inputs)
+{
+    at::ScalarType scalar_type = output.scalar_type();
+    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16,
+                "fused_bgmv_expand3 only supports FP16 and BF16");
+    TORCH_CHECK(x.scalar_type() == torch::kFloat && x.dim() == 3,
+                "x must be FP32 [S,M,R]");
+    TORCH_CHECK(output.dim() == 2 && x.size(1) == output.size(0),
+                "output must be [M,N] and match x tokens");
+    TORCH_CHECK(output_slices.size() >= 1 && output_slices.size() <= 3,
+                "fused_bgmv_expand3 supports one to three slices");
+    TORCH_CHECK(x.size(0) >= static_cast<int64_t>(output_slices.size()) &&
+                x.size(2) == 32,
+                "fused vector expand currently supports rank 32");
+    int64_t covered = offset_start;
+    for (int64_t size : output_slices) {
+        TORCH_CHECK(size >= 0, "output slice sizes must be non-negative");
+        covered += size;
+    }
+    TORCH_CHECK(offset_start >= 0 && covered <= output.size(1),
+                "output slices exceed the output tensor");
+    TORCH_CHECK(indices.dim() == 1 && indices.size(0) == x.size(1),
+                "indices must have one entry per token");
+
+    uint32_t dims[3] = {0, 0, 0};
+    for (size_t i = 0; i < output_slices.size(); ++i) {
+        dims[i] = output_slices[i];
+    }
+    int batch_size = x.size(1);
+    int indices_size = indices.size(0);
+    int num_slices = output_slices.size();
+    int output_full_dim = output.size(1);
+    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
+    at_npu::native::OpCommand cmd;
+    cmd.Name("fused_bgmv_expand3");
+    cmd.SetCustomHandler([scalar_type, stream, x_ptr = x.data_ptr(),
+                          weight0_ptr = weight0.data_ptr(),
+                          weight1_ptr = weight1.data_ptr(),
+                          weight2_ptr = weight2.data_ptr(),
+                          indices_ptr = indices.data_ptr(), indices_size,
+                          output_ptr = output.data_ptr(), batch_size, dims,
+                          num_slices, offset_start, output_full_dim,
+                          add_inputs]() -> int {
+        auto dtype = get_dtype_from_torch(scalar_type);
+        int device_id = 0;
+        int64_t aiv_num = 0;
+        TORCH_CHECK(aclGetDeviceCapability(device_id,
+                    ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
+        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
+        fused_bgmv_expand3_impl(
+            dtype, stream, x_ptr, weight0_ptr, weight1_ptr, weight2_ptr,
+            indices_ptr, indices_size, output_ptr, batch_size,
+            num_tokens_per_core, dims[0], dims[1], dims[2], num_slices,
+            offset_start, output_full_dim, add_inputs);
+        return 0;
+    });
+    cmd.Run();
+}
+
 void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
                  at::Tensor &y, double scale)
 {
@@ -2201,6 +2316,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         "bgmv_expand(Tensor! x, Tensor! weight, Tensor! indices, Tensor! y,"
         "            int slice_offset, int slice_size) -> Tensor");
     ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+
+    ops.def(
+        "fused_bgmv_shrink3(Tensor x, Tensor weight0, Tensor weight1, Tensor weight2,"
+        "                   Tensor indices, Tensor! output, int num_slices, float scale) -> ()");
+    ops.impl("fused_bgmv_shrink3", torch::kPrivateUse1,
+             &vllm_ascend::fused_bgmv_shrink3);
+
+    ops.def(
+        "fused_bgmv_expand3(Tensor x, Tensor weight0, Tensor weight1, Tensor weight2,"
+        "                   Tensor indices, Tensor! output, int[] output_slices,"
+        "                   int offset_start, bool add_inputs) -> ()");
+    ops.impl("fused_bgmv_expand3", torch::kPrivateUse1,
+             &vllm_ascend::fused_bgmv_expand3);
 
     ops.def("sgmv_shrink(Tensor! x, Tensor! weight, Tensor! lora_indices, Tensor! seq_len, Tensor! y, float scale) -> ()");
     ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
