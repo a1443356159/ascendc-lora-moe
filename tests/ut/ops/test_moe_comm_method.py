@@ -7,6 +7,7 @@ from tests.ut.base import TestBase
 from vllm_ascend.ops.fused_moe.moe_comm_method import (
     AllGatherCommImpl,
     AlltoAllCommImpl,
+    FusedMC2CommImpl,
     MC2CommImpl,
 )
 from vllm_ascend.ops.fused_moe.moe_runtime_args import (
@@ -94,6 +95,17 @@ class TestMoECommMethod(TestBase):
         # Test finalize method
         comm_impl.finalize(h_out, reduce_results=True, padded_hidden_states_shape=padded_hidden_states_shape)
         mock_pf_instance.finalize.assert_called_once_with(h_out, True, None)
+
+    @patch("vllm_ascend.ops.fused_moe.moe_comm_method.PrepareAndFinalizeWithMC2")
+    @patch("vllm_ascend.ops.fused_moe.moe_comm_method.TokenDispatcherWithMC2")
+    def test_fused_mc2_comm_impl_accepts_quant_type(self, mock_token_dispatcher, mock_prepare_finalize):
+        mock_token_dispatcher.return_value = MagicMock()
+        mock_prepare_finalize.return_value = MagicMock()
+
+        comm_impl = FusedMC2CommImpl(self.moe_config, QuantType.W8A8)
+
+        self.assertEqual(comm_impl.quant_type, QuantType.W8A8)
+        self.assertIsNone(comm_impl.expert_token_nums)
 
     @patch("vllm_ascend.ascend_forward_context.get_forward_context")
     @patch("vllm_ascend.ops.fused_moe.moe_comm_method.PrepareAndFinalizeWithMC2")

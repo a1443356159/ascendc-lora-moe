@@ -354,7 +354,9 @@ class TestTokenDispatcherWithAllGather(TestBase):
         self.dispatcher = TokenDispatcherWithAllGather(**kwargs)
 
         # Mock NPU functions
-        self.patcher_npu_moe_init_routing_custom = patch("torch.ops._C_ascend.npu_moe_init_routing_custom")
+        self.patcher_npu_moe_init_routing_custom = patch(
+            "torch.ops._C_ascend.npu_moe_init_routing_custom", create=True
+        )
         self.mock_npu_moe_init_routing_custom = self.patcher_npu_moe_init_routing_custom.start()
         self.mock_npu_moe_init_routing_custom.return_value = (
             torch.randn(6, 128),  # sorted_hidden_states
@@ -369,6 +371,60 @@ class TestTokenDispatcherWithAllGather(TestBase):
     def tearDown(self):
         self.patcher_npu_moe_init_routing_custom.stop()
         self.patcher_npu_moe_token_unpermute.stop()
+
+    def test_w8a8_optimized_uses_cumulative_group_list(self):
+        dispatcher = TokenDispatcherWithAllGather(
+            top_k=2,
+            num_local_experts=4,
+            ep_size=1,
+            dynamic_eplb=False,
+            quant_type=QuantType.W8A8,
+            device_type=AscendDeviceType.A2,
+            moe_gmm_kernel_mode="optimized",
+        )
+        token_dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=torch.randn(3, 128),
+            topk_weights=torch.rand(3, 2),
+            topk_ids=torch.tensor([[0, 1], [1, 2], [2, 3]]),
+            quant_type=QuantType.W8A8,
+        )
+        result = dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+        call_kwargs = self.mock_npu_moe_init_routing_custom.call_args.kwargs
+        self.assertEqual(call_kwargs["expert_tokens_num_type"], EXPERT_TOKEN_NUMS_TYPE_CUMSUM)
+        self.assertEqual(result.group_list_type, EXPERT_TOKEN_NUMS_TYPE_CUMSUM)
+
+    def test_w8a8_legacy_keeps_count_group_list(self):
+        dispatcher = TokenDispatcherWithAllGather(
+            top_k=2,
+            num_local_experts=4,
+            ep_size=1,
+            dynamic_eplb=False,
+            quant_type=QuantType.W8A8,
+            device_type=AscendDeviceType.A2,
+            moe_gmm_kernel_mode="legacy",
+        )
+        token_dispatch_input = build_token_dispatch_input_fixture(
+            hidden_states=torch.randn(3, 128),
+            topk_weights=torch.rand(3, 2),
+            topk_ids=torch.tensor([[0, 1], [1, 2], [2, 3]]),
+            quant_type=QuantType.W8A8,
+        )
+        result = dispatcher.token_dispatch(token_dispatch_input=token_dispatch_input)
+        call_kwargs = self.mock_npu_moe_init_routing_custom.call_args.kwargs
+        self.assertEqual(call_kwargs["expert_tokens_num_type"], EXPERT_TOKEN_NUMS_TYPE_COUNT)
+        self.assertEqual(result.group_list_type, EXPERT_TOKEN_NUMS_TYPE_COUNT)
+
+    def test_optimized_rejects_dynamic_eplb(self):
+        with pytest.raises(ValueError, match="optimized is unsupported"):
+            TokenDispatcherWithAllGather(
+                top_k=2,
+                num_local_experts=4,
+                ep_size=1,
+                dynamic_eplb=True,
+                quant_type=QuantType.W8A8,
+                device_type=AscendDeviceType.A2,
+                moe_gmm_kernel_mode="optimized",
+            )
 
     @pytest.mark.skip("Skip as register_kernels has NPU SocName checking in CANN 8.5.0.")
     def test_token_dispatch_without_expert_map(self):

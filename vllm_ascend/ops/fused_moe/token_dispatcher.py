@@ -28,6 +28,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed.parallel_state import get_ep_group
 
+from vllm_ascend import envs
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.parallel_state import get_mc2_group
@@ -39,6 +40,10 @@ from vllm_ascend.ops.fused_moe.moe_runtime_args import (
     MoETokenDispatchInput,
     MoETokenDispatchOutput,
     TMoECombineMetadata,
+)
+from vllm_ascend.ops.fused_moe.moe_gmm_dispatch import (
+    MoeGmmDispatchKey,
+    select_group_list_type,
 )
 from vllm_ascend.quantization.quant_type import QuantType
 from vllm_ascend.utils import (
@@ -348,6 +353,21 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
         self.num_experts_local = (
             num_experts_local.item() if torch.is_tensor(num_experts_local) else int(num_experts_local)
         )
+        mode = kwargs.get("moe_gmm_kernel_mode")
+        if mode is None:
+            mode = envs.VLLM_ASCEND_MOE_GMM_KERNEL
+        device_type = kwargs.get("device_type")
+        if device_type is None:
+            device_type = get_ascend_device_type()
+        dispatch_key = MoeGmmDispatchKey(
+            device_type=device_type,
+            quant_type=kwargs.get("quant_type", QuantType.NONE),
+            ep_size=int(kwargs.get("ep_size", 1)),
+            dynamic_eplb=bool(kwargs.get("dynamic_eplb", False)),
+        )
+        # Resolve once before graph capture. Replay never branches on request
+        # metadata and never allocates a count-to-cumulative conversion tensor.
+        self.group_list_type = select_group_list_type(mode, dispatch_key)
 
     def token_dispatch(
         self,
@@ -398,13 +418,13 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             scale=dynamic_scale,
             active_num=num_tokens * self.top_k,
             expert_num=global_num_experts,
-            expert_tokens_num_type=1,
+            expert_tokens_num_type=self.group_list_type,
             expert_tokens_num_flag=True,
             active_expert_range=[first_expert_idx, last_expert_idx],
             quant_mode=quant_mode,
         )
         expert_tokens = expert_tokens.to(torch.int64)
-        group_list_type = 1  # `count` mode
+        group_list_type = self.group_list_type
 
         return MoETokenDispatchOutput(
             hidden_states=sorted_hidden_states,

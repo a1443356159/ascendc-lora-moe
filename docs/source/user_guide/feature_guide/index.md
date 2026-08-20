@@ -11,6 +11,7 @@ Ai_QoS_introduction_en
 quantization
 sleep_mode
 structured_output
+moe_gmm
 lora
 eplb_swift_balancer
 netloader

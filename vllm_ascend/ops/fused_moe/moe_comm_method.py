@@ -52,14 +52,14 @@ def get_moe_comm_method(moe_comm_type: MoECommType | None) -> MoECommMethod | No
     return _MoECommMethods.get(moe_comm_type)
 
 
-def setup_moe_comm_method(moe_config):
+def setup_moe_comm_method(moe_config, quant_type: QuantType = QuantType.NONE):
     if moe_config.ep_size > 1:
-        _MoECommMethods[MoECommType.ALLTOALL] = AlltoAllCommImpl(moe_config)
-        _MoECommMethods[MoECommType.ALLGATHER] = AllGatherCommImpl(moe_config)
-        _MoECommMethods[MoECommType.MC2] = MC2CommImpl(moe_config)
-        _MoECommMethods[MoECommType.FUSED_MC2] = FusedMC2CommImpl(moe_config)
+        _MoECommMethods[MoECommType.ALLTOALL] = AlltoAllCommImpl(moe_config, quant_type)
+        _MoECommMethods[MoECommType.ALLGATHER] = AllGatherCommImpl(moe_config, quant_type)
+        _MoECommMethods[MoECommType.MC2] = MC2CommImpl(moe_config, quant_type)
+        _MoECommMethods[MoECommType.FUSED_MC2] = FusedMC2CommImpl(moe_config, quant_type)
     else:
-        _MoECommMethods[MoECommType.ALLGATHER] = AllGatherCommImpl(moe_config)
+        _MoECommMethods[MoECommType.ALLGATHER] = AllGatherCommImpl(moe_config, quant_type)
 
 
 def set_gmmswigluquant_method():
@@ -87,8 +87,9 @@ class FusedExpertsResult:
 class MoECommMethod(ABC):
     """Base class for MoE communication methods."""
 
-    def __init__(self, moe_config: FusedMoEConfig):
+    def __init__(self, moe_config: FusedMoEConfig, quant_type: QuantType = QuantType.NONE):
         self.moe_config = moe_config
+        self.quant_type = quant_type
 
         self.token_dispatcher = self._get_token_dispatcher()
         self.prepare_finalize = self._get_prepare_finalize()
@@ -206,6 +207,9 @@ class AllGatherCommImpl(MoECommMethod):
             top_k=self.moe_config.experts_per_token,
             num_experts=self.moe_config.num_experts,
             num_local_experts=self.moe_config.num_local_experts,
+            ep_size=self.moe_config.ep_size,
+            dynamic_eplb=get_ascend_config().eplb_config.dynamic_eplb,
+            quant_type=self.quant_type,
         )
 
     def _get_prepare_finalize(self):
@@ -266,8 +270,8 @@ class FusedMC2CommImpl(MoECommMethod):
     Communication and Computation parallelism on Ascend devices.
     """
 
-    def __init__(self, moe_config):
-        super().__init__(moe_config)
+    def __init__(self, moe_config, quant_type: QuantType = QuantType.NONE):
+        super().__init__(moe_config, quant_type)
         if get_ascend_config().enable_fused_mc2 == 1:
             self.expert_token_nums = torch.zeros([self.moe_config.num_local_experts], dtype=torch.int32, device="npu")
         else:

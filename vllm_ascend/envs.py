@@ -113,6 +113,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_LORA_KERNEL": lambda: _parse_choice_flag(
         "VLLM_ASCEND_LORA_KERNEL", "auto", ("auto", "grouped", "legacy")
     ),
+    # MoE grouped-matmul dispatch backend. Valid values are auto, optimized,
+    # and legacy. "auto" enables only entries in the offline-validated
+    # support table, "optimized" requires a supported entry, and "legacy"
+    # preserves count-mode routing metadata. Default: legacy. Non-sensitive
+    # and read once when the AllGather token dispatcher is constructed.
+    "VLLM_ASCEND_MOE_GMM_KERNEL": lambda: _parse_choice_flag(
+        "VLLM_ASCEND_MOE_GMM_KERNEL", "legacy", ("auto", "optimized", "legacy")
+    ),
     # Whether to anbale dynamic EPLB
     "DYNAMIC_EPLB": lambda: os.getenv("DYNAMIC_EPLB", "false").lower(),
     # Whether to enable fused MC2 (`dispatch_gmm_combine_decode` / `dispatch_ffn_combine`).

@@ -504,8 +504,8 @@ class AscendFusedMoE(FusedMoE):
         self.enable_shared_expert_dp = ascend_config.enable_shared_expert_dp
         self.enable_npugraph_ex_static_kernel = ascend_config.ascend_compilation_config.enable_static_kernel
 
-        setup_moe_comm_method(self.moe_config)
         self.quant_type = self._get_quant_type()
+        setup_moe_comm_method(self.moe_config, self.quant_type)
 
         self.runner = AscendMoERunner(
             self.layer_name,
