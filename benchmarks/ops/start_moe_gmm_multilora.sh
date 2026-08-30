@@ -3,12 +3,16 @@
 
 set -eo pipefail
 
-NPU_ID=${1:-2}
-PORT=${2:-8012}
-MEMORY_UTILIZATION=${3:-0.80}
-LORA_KERNEL=${4:-auto}
-MOE_GMM_KERNEL=${5:-legacy}
-PROFILER_DIR=${6:-}
+# Usage: start_moe_gmm_multilora.sh [npu_id] [port] [memory_utilization]
+#        [lora_kernel] [moe_gmm_kernel] [profiler_dir]
+readonly NPU_ID=${1:-2}
+readonly PORT=${2:-8012}
+readonly MEMORY_UTILIZATION=${3:-0.80}
+readonly LORA_KERNEL=${4:-auto}
+readonly MOE_GMM_KERNEL=${5:-legacy}
+readonly PROFILER_DIR=${6:-}
+readonly REPO_ROOT=/workspace/yyy/worktrees/vllm-ascend-moe-gmm
+readonly VENV_ROOT=/workspace/yyy/envs/vllm-ascend-moe-gmm
 
 case "${LORA_KERNEL}" in
   auto|grouped|legacy) ;;
@@ -26,10 +30,12 @@ case "${MOE_GMM_KERNEL}" in
     ;;
 esac
 
+# shellcheck disable=SC1091
 source /usr/local/Ascend/ascend-toolkit/set_env.sh
+# shellcheck disable=SC1091
 source /usr/local/Ascend/nnal/atb/set_env.sh
 
-export PATH=/workspace/yyy/envs/vllm-ascend-moe-gmm/bin:/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin:/usr/local/Ascend/cann-9.0.0/tools/bishengir/bin:/usr/local/bin:/usr/bin:/bin
+export PATH="${VENV_ROOT}/bin:/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin:/usr/local/Ascend/cann-9.0.0/tools/bishengir/bin:/usr/local/bin:/usr/bin:/bin"
 export TRITON_NPU_COMPILER_PATH=/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin
 export SOC_VERSION=ascend910b2
 export TASK_QUEUE_ENABLE=1
@@ -48,9 +54,9 @@ if [[ -n "${PROFILER_DIR}" ]]; then
   )
 fi
 
-cd /workspace/yyy/worktrees/vllm-ascend-moe-gmm
+cd "${REPO_ROOT}"
 
-exec /workspace/yyy/envs/vllm-ascend-moe-gmm/bin/vllm serve \
+exec "${VENV_ROOT}/bin/vllm" serve \
   /workspace/yyy/models/Qwen3-VL-30B-A3B-Instruct-w8a8 \
   --host 127.0.0.1 \
   --port "${PORT}" \

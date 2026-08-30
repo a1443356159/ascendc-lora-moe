@@ -10,6 +10,10 @@ import hashlib
 import json
 from pathlib import Path
 
+DEFAULT_REFERENCE_THROUGHPUT = 533.5093023833803
+DEFAULT_HARD_THROUGHPUT = 560.18
+DEFAULT_TARGET_THROUGHPUT = 576.19
+
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -19,10 +23,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--fixed-legacy", type=Path)
     parser.add_argument("--fixed-optimized", type=Path)
     parser.add_argument("--all-legacy", type=Path)
-    parser.add_argument("--reference-throughput", type=float, default=533.5093023833803)
-    parser.add_argument("--hard-throughput", type=float, default=560.18)
-    parser.add_argument("--target-throughput", type=float, default=576.19)
-    return parser.parse_args()
+    parser.add_argument("--reference-throughput", type=float, default=DEFAULT_REFERENCE_THROUGHPUT)
+    parser.add_argument("--hard-throughput", type=float, default=DEFAULT_HARD_THROUGHPUT)
+    parser.add_argument("--target-throughput", type=float, default=DEFAULT_TARGET_THROUGHPUT)
+    args = parser.parse_args()
+    if bool(args.fixed_legacy) != bool(args.fixed_optimized):
+        parser.error("--fixed-legacy and --fixed-optimized must be provided together")
+    return args
 
 
 def _load(path: Path) -> dict:
@@ -57,10 +64,16 @@ def _stable_request_count(payload: dict) -> int:
     return sum(len(contents) == 1 for contents in outputs.values())
 
 
+def _validate_protocols(legacy: dict, optimized: dict) -> None:
+    if legacy["protocol"] != optimized["protocol"]:
+        raise ValueError("legacy and optimized results use different benchmark protocols")
+
+
 def main() -> None:
     args = _parse_args()
     legacy = _load(args.legacy)
     optimized = _load(args.optimized)
+    _validate_protocols(legacy, optimized)
     all_legacy = _load(args.all_legacy) if args.all_legacy else None
     legacy_throughput = legacy["median_throughput_tok_s"]
     optimized_throughput = optimized["median_throughput_tok_s"]
@@ -75,9 +88,7 @@ def main() -> None:
     deterministic_match = not mismatching_keys and legacy_rows.keys() == optimized_rows.keys()
     fixed_comparison = None
     fixed_outputs_match = deterministic_match
-    if args.fixed_legacy or args.fixed_optimized:
-        if not args.fixed_legacy or not args.fixed_optimized:
-            raise ValueError("--fixed-legacy and --fixed-optimized must be provided together")
+    if args.fixed_legacy:
         fixed_legacy_rows = _indexed_rows(_load(args.fixed_legacy))
         fixed_optimized_rows = _indexed_rows(_load(args.fixed_optimized))
         fixed_matching = [

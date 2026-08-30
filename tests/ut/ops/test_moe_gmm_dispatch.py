@@ -23,7 +23,7 @@ def _key(**overrides) -> MoeGmmDispatchKey:
     return MoeGmmDispatchKey(**values)
 
 
-def test_initial_auto_table_supports_single_card_a2_w8a8():
+def test_supported_key_is_forced_only_by_optimized_mode():
     key = _key()
     assert supports_cumulative_group_list(key)
     assert select_group_list_type("auto", key) == 1

@@ -424,13 +424,12 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
             quant_mode=quant_mode,
         )
         expert_tokens = expert_tokens.to(torch.int64)
-        group_list_type = self.group_list_type
 
         return MoETokenDispatchOutput(
             hidden_states=sorted_hidden_states,
             dynamic_scale=dynamic_scale if with_quant else None,
             group_list=expert_tokens,
-            group_list_type=group_list_type,
+            group_list_type=self.group_list_type,
             combine_metadata=MoEAllGatherCombineMetadata(
                 topk_weights=topk_weights,
                 expanded_row_idx=expanded_row_idx,

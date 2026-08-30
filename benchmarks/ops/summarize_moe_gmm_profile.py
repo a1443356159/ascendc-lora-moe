@@ -8,8 +8,16 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from collections import Counter, defaultdict
+from collections import Counter
 from pathlib import Path
+
+PROFILE_CATEGORIES = (
+    "Cumsum",
+    "TensorMove",
+    "MoeInitRouting",
+    "GroupedMatmul",
+    "AI_CPU",
+)
 
 
 def _duration(row: dict[str, str]) -> float:
@@ -18,8 +26,10 @@ def _duration(row: dict[str, str]) -> float:
 
 
 def summarize(path: Path) -> dict[str, object]:
-    categories: dict[str, dict[str, float | int]] = defaultdict(
-        lambda: {"count": 0, "duration_us": 0.0})
+    categories: dict[str, dict[str, float | int]] = {
+        category: {"count": 0, "duration_us": 0.0}
+        for category in PROFILE_CATEGORIES
+    }
     cumsum_shapes: Counter[str] = Counter()
     cumsum_samples: list[dict[str, object]] = []
 
