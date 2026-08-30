@@ -1,0 +1,2683 @@
+From 282fdfae09575bf4f90a3140523bc6cafacd73cc Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Thu, 20 Aug 2026 04:12:45 +0000
+Subject: [PATCH 1/3] perf(lora): add grouped multi-LoRA dispatch
+
+Add grouped shrink and expand kernels with auto, grouped, and legacy selection. Preserve full-graph capture compatibility and include unit, NPU, benchmark, and service-regression coverage.
+
+Signed-off-by: Codex <codex@openai.com>
+---
+ benchmarks/lora/benchmark_grouped_lora.py     | 198 ++++++++++
+ benchmarks/lora/check_service_regression.py   | 138 +++++++
+ benchmarks/lora/start_orbitmoe_multilora.sh   |  51 +++
+ csrc/kernels/fused_bgmv_expand.cpp            | 348 ++++++++++++++++++
+ csrc/kernels/fused_bgmv_shrink.cpp            | 190 ++++++++++
+ csrc/ops.h                                    |  15 +
+ csrc/torch_binding.cpp                        | 128 +++++++
+ csrc/torch_binding_meta.cpp                   |  14 +
+ docs/source/user_guide/feature_guide/lora.md  |  54 ++-
+ .../ops/singlecard_ops/test_grouped_lora.py   | 293 +++++++++++++++
+ tests/ut/lora/test_grouped_lora_metadata.py   | 153 ++++++++
+ vllm_ascend/envs.py                           |  16 +
+ vllm_ascend/lora/grouped_lora.py              | 314 ++++++++++++++++
+ vllm_ascend/lora/grouped_lora_dispatch.py     | 155 ++++++++
+ vllm_ascend/lora/lora_ops.py                  |  66 ++++
+ vllm_ascend/lora/punica_npu.py                | 290 ++++++++++++++-
+ 16 files changed, 2414 insertions(+), 9 deletions(-)
+ create mode 100644 benchmarks/lora/benchmark_grouped_lora.py
+ create mode 100644 benchmarks/lora/check_service_regression.py
+ create mode 100755 benchmarks/lora/start_orbitmoe_multilora.sh
+ create mode 100644 csrc/kernels/fused_bgmv_expand.cpp
+ create mode 100644 csrc/kernels/fused_bgmv_shrink.cpp
+ create mode 100644 tests/e2e/nightly/single_node/ops/singlecard_ops/test_grouped_lora.py
+ create mode 100644 tests/ut/lora/test_grouped_lora_metadata.py
+ create mode 100644 vllm_ascend/lora/grouped_lora.py
+ create mode 100644 vllm_ascend/lora/grouped_lora_dispatch.py
+
+diff --git a/benchmarks/lora/benchmark_grouped_lora.py b/benchmarks/lora/benchmark_grouped_lora.py
+new file mode 100644
+index 00000000..56503c1b
+--- /dev/null
++++ b/benchmarks/lora/benchmark_grouped_lora.py
+@@ -0,0 +1,198 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++
++"""Offline Ascend grouped-vs-legacy dense Multi-LoRA microbenchmark."""
++
++from __future__ import annotations
++
++import argparse
++import json
++import time
++
++import torch
++
++from vllm_ascend.lora.grouped_lora import (
++    GroupedLoRAMetadata,
++    lora_expand,
++    lora_shrink,
++)
++from vllm_ascend.lora.grouped_lora_dispatch import make_dispatch_key
++from vllm_ascend.lora.lora_ops import (
++    bgmv_expand_slice,
++    bgmv_shrink,
++    fused_bgmv_expand3,
++    fused_bgmv_shrink3,
++)
++from vllm_ascend.utils import enable_custom_op
++
++
++def _parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--dtype", choices=("float16", "bfloat16"), default="bfloat16")
++    parser.add_argument("--tokens", type=int, nargs="+", default=[1, 4, 8, 16, 32, 64])
++    parser.add_argument("--rank", type=int, nargs="+", default=[8, 16, 32, 64])
++    parser.add_argument("--hidden-size", type=int, default=2048)
++    parser.add_argument("--output-slices", type=int, nargs="+", default=[4096, 512, 512])
++    parser.add_argument("--max-loras", type=int, default=8)
++    parser.add_argument("--active-loras", type=int, default=5)
++    parser.add_argument("--warmup", type=int, default=10)
++    parser.add_argument("--iterations", type=int, default=50)
++    parser.add_argument("--json-output")
++    return parser.parse_args()
++
++
++def _measure(fn, warmup: int, iterations: int) -> float:
++    for _ in range(warmup):
++        fn()
++    torch.npu.synchronize()
++    started = time.perf_counter()
++    for _ in range(iterations):
++        fn()
++    torch.npu.synchronize()
++    return (time.perf_counter() - started) * 1000 / iterations
++
++
++def _case(args: argparse.Namespace, dtype: torch.dtype, tokens: int, rank: int) -> dict:
++    slots = [row % args.active_loras for row in range(tokens)]
++    indices = torch.tensor(slots, dtype=torch.long, device="npu")
++    metadata = GroupedLoRAMetadata.make(tokens, args.max_loras, "npu")
++    metadata.prepare(slots)
++    x = torch.randn(tokens, args.hidden_size, dtype=dtype, device="npu")
++    a_weights = [
++        torch.randn(args.max_loras, 1, rank, args.hidden_size, dtype=dtype, device="npu")
++        * 0.01
++        for _ in args.output_slices
++    ]
++    b_weights = [
++        torch.randn(args.max_loras, 1, size, rank, dtype=dtype, device="npu") * 0.01
++        for size in args.output_slices
++    ]
++    grouped_buffer = torch.empty(
++        len(args.output_slices), tokens, rank, dtype=torch.float32, device="npu"
++    )
++    legacy_buffer = torch.empty_like(grouped_buffer)
++    grouped_output = torch.zeros(tokens, sum(args.output_slices), dtype=dtype, device="npu")
++    legacy_output = torch.zeros_like(grouped_output)
++    fused_buffer = torch.empty_like(grouped_buffer)
++    fused_output = torch.zeros_like(grouped_output)
++    op_args = metadata.op_args(tokens)
++
++    def grouped_shrink():
++        lora_shrink(x, a_weights, *op_args, grouped_buffer, 1.0)
++
++    def grouped_expand():
++        lora_expand(
++            grouped_buffer,
++            b_weights,
++            *op_args,
++            grouped_output,
++            args.output_slices,
++            0,
++            True,
++        )
++
++    def legacy_shrink():
++        for slice_idx in range(len(args.output_slices)):
++            bgmv_shrink(x, a_weights[slice_idx], legacy_buffer[slice_idx], indices, 1.0)
++
++    def legacy_expand():
++        offset = 0
++        for slice_idx, output_size in enumerate(args.output_slices):
++            bgmv_expand_slice(
++                legacy_buffer[slice_idx],
++                b_weights[slice_idx],
++                legacy_output,
++                indices,
++                offset,
++                output_size,
++                True,
++            )
++            offset += output_size
++
++    grouped_shrink_ms = _measure(grouped_shrink, args.warmup, args.iterations)
++    grouped_expand_ms = _measure(grouped_expand, args.warmup, args.iterations)
++    legacy_shrink_ms = _measure(legacy_shrink, args.warmup, args.iterations)
++    legacy_expand_ms = _measure(legacy_expand, args.warmup, args.iterations)
++    grouped_ms = grouped_shrink_ms + grouped_expand_ms
++    legacy_ms = legacy_shrink_ms + legacy_expand_ms
++    speedup = legacy_ms / grouped_ms
++    key = make_dispatch_key(
++        op="linear",
++        dtype=dtype,
++        rank=rank,
++        num_tokens=tokens,
++        max_tokens_per_lora=(tokens + args.active_loras - 1) // args.active_loras,
++        k=args.hidden_size,
++        n=sum(args.output_slices),
++        num_slices=len(args.output_slices),
++    )
++    result = {
++        "key": key.__dict__,
++        "grouped_ms": grouped_ms,
++        "grouped_shrink_ms": grouped_shrink_ms,
++        "grouped_expand_ms": grouped_expand_ms,
++        "legacy_ms": legacy_ms,
++        "legacy_shrink_ms": legacy_shrink_ms,
++        "legacy_expand_ms": legacy_expand_ms,
++        "speedup": speedup,
++        "dispatch": speedup >= 1.05,
++    }
++    fused_eligible = (
++        rank == 32
++        and len(args.output_slices) <= 3
++        and args.hidden_size <= 11776
++        and args.hidden_size % 16 == 0
++        and all(size % 2 == 0 for size in args.output_slices)
++    )
++    if fused_eligible:
++        def fused_shrink():
++            fused_bgmv_shrink3(x, a_weights, fused_buffer, indices, 1.0)
++
++        def fused_expand():
++            fused_bgmv_expand3(
++                fused_buffer,
++                b_weights,
++                fused_output,
++                indices,
++                args.output_slices,
++                0,
++                True,
++            )
++
++        fused_shrink_ms = _measure(fused_shrink, args.warmup, args.iterations)
++        fused_expand_ms = _measure(fused_expand, args.warmup, args.iterations)
++        fused_ms = fused_shrink_ms + fused_expand_ms
++        result.update(
++            fused_ms=fused_ms,
++            fused_shrink_ms=fused_shrink_ms,
++            fused_expand_ms=fused_expand_ms,
++            fused_speedup=legacy_ms / fused_ms,
++            fused_shrink_speedup=legacy_shrink_ms / fused_shrink_ms,
++            fused_expand_speedup=legacy_expand_ms / fused_expand_ms,
++            fused_dispatch=(
++                legacy_shrink_ms / fused_shrink_ms >= 1.05
++                and legacy_expand_ms / fused_expand_ms >= 1.05
++            ),
++        )
++    return result
++
++
++def main() -> None:
++    args = _parse_args()
++    enable_custom_op()
++    dtype = getattr(torch, args.dtype)
++    results = [
++        _case(args, dtype, tokens, rank)
++        for rank in args.rank
++        for tokens in args.tokens
++    ]
++    payload = {"minimum_speedup": 1.05, "results": results}
++    print(json.dumps(payload, indent=2))
++    if args.json_output:
++        with open(args.json_output, "w", encoding="utf-8") as output_file:
++            json.dump(payload, output_file, indent=2)
++            output_file.write("\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/benchmarks/lora/check_service_regression.py b/benchmarks/lora/check_service_regression.py
+new file mode 100644
+index 00000000..e56aee77
+--- /dev/null
++++ b/benchmarks/lora/check_service_regression.py
+@@ -0,0 +1,138 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: Apache-2.0
++"""Run deterministic Base/Multi-LoRA service requests and compare token IDs."""
++
++from __future__ import annotations
++
++import argparse
++import json
++import time
++import urllib.error
++import urllib.request
++from pathlib import Path
++from typing import Any
++
++
++BASE_MODEL = "/workspace/yyy/models/Qwen3-VL-30B-A3B-Instruct-w8a8"
++MODELS = [BASE_MODEL, "lora_a", "lora_b", "lora_c", "lora_d", "lora_e"]
++PROMPTS = [
++    "用一句话解释什么是遥感。",
++    "列出三种常见的卫星轨道。",
++    "计算 17 + 25，只输出结果。",
++    "为什么云层会影响光学遥感？",
++    "简要说明变化检测的用途。",
++]
++
++
++def post_json(url: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
++    request = urllib.request.Request(
++        url,
++        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
++        headers={"Content-Type": "application/json"},
++        method="POST",
++    )
++    try:
++        with urllib.request.urlopen(request, timeout=timeout) as response:
++            return json.load(response)
++    except urllib.error.HTTPError as error:
++        detail = error.read().decode("utf-8", errors="replace")
++        raise RuntimeError(f"HTTP {error.code}: {detail}") from error
++
++
++def run_requests(base_url: str, timeout: float) -> list[dict[str, Any]]:
++    results = []
++    endpoint = f"{base_url.rstrip('/')}/v1/chat/completions"
++    for model in MODELS:
++        for prompt_index, prompt in enumerate(PROMPTS):
++            payload = {
++                "model": model,
++                "messages": [{"role": "user", "content": prompt}],
++                "temperature": 0,
++                "seed": 0,
++                "max_tokens": 16,
++                "return_token_ids": True,
++            }
++            started = time.perf_counter()
++            response = post_json(endpoint, payload, timeout)
++            latency = time.perf_counter() - started
++            choice = response["choices"][0]
++            results.append(
++                {
++                    "model": model,
++                    "prompt_index": prompt_index,
++                    "prompt": prompt,
++                    "token_ids": choice["token_ids"],
++                    "text": choice["message"]["content"],
++                    "finish_reason": choice["finish_reason"],
++                    "latency_seconds": latency,
++                }
++            )
++            print(
++                f"{model} prompt={prompt_index} tokens={len(choice['token_ids'])} "
++                f"latency={latency:.3f}s",
++                flush=True,
++            )
++    return results
++
++
++def compare_results(
++    baseline: list[dict[str, Any]], candidate: list[dict[str, Any]]
++) -> list[str]:
++    baseline_by_key = {
++        (item["model"], item["prompt_index"]): item for item in baseline
++    }
++    failures = []
++    for item in candidate:
++        key = (item["model"], item["prompt_index"])
++        expected = baseline_by_key.get(key)
++        if expected is None:
++            failures.append(f"missing baseline entry: {key}")
++        elif item["token_ids"] != expected["token_ids"]:
++            failures.append(
++                f"token mismatch: {key}: expected={expected['token_ids']} "
++                f"actual={item['token_ids']}"
++            )
++    if len(candidate) != len(baseline):
++        failures.append(
++            f"result count mismatch: baseline={len(baseline)} candidate={len(candidate)}"
++        )
++    return failures
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--base-url", default="http://127.0.0.1:8012")
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--compare", type=Path)
++    parser.add_argument("--timeout", type=float, default=120.0)
++    return parser.parse_args()
++
++
++def main() -> int:
++    args = parse_args()
++    results = run_requests(args.base_url, args.timeout)
++    document = {
++        "base_url": args.base_url,
++        "models": MODELS,
++        "prompts": PROMPTS,
++        "results": results,
++    }
++    args.output.parent.mkdir(parents=True, exist_ok=True)
++    args.output.write_text(
++        json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
++    )
++    if args.compare is None:
++        print(f"wrote {len(results)} results to {args.output}")
++        return 0
++
++    baseline = json.loads(args.compare.read_text(encoding="utf-8"))["results"]
++    failures = compare_results(baseline, results)
++    if failures:
++        print("\n".join(failures))
++        return 1
++    print(f"all {len(results)} token-ID results match {args.compare}")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/benchmarks/lora/start_orbitmoe_multilora.sh b/benchmarks/lora/start_orbitmoe_multilora.sh
+new file mode 100755
+index 00000000..64fd1afb
+--- /dev/null
++++ b/benchmarks/lora/start_orbitmoe_multilora.sh
+@@ -0,0 +1,51 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++
++set -eo pipefail
++
++NPU_ID=${1:-2}
++PORT=${2:-8012}
++MEMORY_UTILIZATION=${3:-0.80}
++LORA_KERNEL=${4:-auto}
++
++case "${LORA_KERNEL}" in
++  auto|grouped|legacy) ;;
++  *)
++    echo "LORA_KERNEL must be auto, grouped, or legacy" >&2
++    exit 2
++    ;;
++esac
++
++source /usr/local/Ascend/ascend-toolkit/set_env.sh
++source /usr/local/Ascend/nnal/atb/set_env.sh
++
++export PATH=/workspace/yyy/envs/vllm-ascend-multilora/bin:/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin:/usr/local/Ascend/cann-9.0.0/tools/bishengir/bin:/usr/local/bin:/usr/bin:/bin
++export TRITON_NPU_COMPILER_PATH=/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin
++export SOC_VERSION=ascend910b2
++export TASK_QUEUE_ENABLE=1
++export OMP_NUM_THREADS=1
++export ASCEND_RT_VISIBLE_DEVICES="${NPU_ID}"
++export PYTORCH_NPU_ALLOC_CONF=max_split_size_mb:256
++export VLLM_ASCEND_LORA_KERNEL="${LORA_KERNEL}"
++
++cd /workspace/yyy/worktrees/vllm-ascend-multilora
++
++exec /workspace/yyy/envs/vllm-ascend-multilora/bin/vllm serve \
++  /workspace/yyy/models/Qwen3-VL-30B-A3B-Instruct-w8a8 \
++  --host 127.0.0.1 \
++  --port "${PORT}" \
++  --trust-remote-code \
++  --max-model-len 16640 \
++  --max-num-batched-tokens 16384 \
++  --gpu-memory-utilization "${MEMORY_UTILIZATION}" \
++  --limit-mm-per-prompt.video 0 \
++  --compilation-config '{"cudagraph_specialize_lora": false}' \
++  --enable-lora \
++  --max-lora-rank 32 \
++  --max-loras 8 \
++  --lora-modules \
++    lora_a=/workspace/yyy/loras/lora_a_spatial/adapter-last \
++    lora_b=/workspace/yyy/loras/lora_b_perception/adapter-last \
++    lora_c=/workspace/yyy/loras/lora_c_counting/epoch-2 \
++    lora_d=/workspace/yyy/loras/lora_d_description_reasoning/epoch-2 \
++    lora_e=/workspace/yyy/loras/lora_e_change/adapter-last
+diff --git a/csrc/kernels/fused_bgmv_expand.cpp b/csrc/kernels/fused_bgmv_expand.cpp
+new file mode 100644
+index 00000000..c688698b
+--- /dev/null
++++ b/csrc/kernels/fused_bgmv_expand.cpp
+@@ -0,0 +1,348 @@
++/*
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include "kernel_operator.h"
++#include "types.h"
++
++// Vector-core packed-slice expansion for rank 32. One launch processes Q/K/V
++// and keeps Base rows untouched (add mode) or writes zero (overwrite mode).
++template <typename scalar_t>
++class FusedBGMVExpand3 {
++public:
++    using X_T = float;
++    using W_T = scalar_t;
++    using Y_T = scalar_t;
++
++    static constexpr int32_t RANK = 32;
++    static constexpr int32_t BUFFER_NUM = 2;
++    static constexpr int32_t NUM_ELEMENTS_PER_REPEAT = 64;
++    static constexpr int32_t MASK_COUNT = 64;
++    static constexpr int32_t NUM_BLOCKS_PER_REPEAT = 8;
++    static constexpr int32_t W_IN_TILE_NUM_ELEMENTS = 8192;
++    static constexpr int32_t Y_OUT_TILE_NUM_ELEMENTS = 4096;
++    static constexpr int32_t BLOCK_REDUCE_NUM_REPEATS = 128;
++    static constexpr int32_t PAIR_REDUCE_NUM_REPEATS_16 = 16;
++    static constexpr int32_t PAIR_REDUCE_NUM_REPEATS_32 = 8;
++
++    __aicore__ inline FusedBGMVExpand3(AscendC::TPipe* pipe) : pipe_(pipe) {}
++
++    __aicore__ inline void Init(__gm__ void* x, __gm__ void* weight0, __gm__ void* weight1,
++                                __gm__ void* weight2, __gm__ void* indices, uint32_t indicesSize,
++                                __gm__ void* y, uint32_t batchSize, uint32_t numTokensPerCore,
++                                uint32_t outputDim0, uint32_t outputDim1, uint32_t outputDim2,
++                                uint32_t numSlices, uint32_t offsetStart, uint32_t outputFullDim,
++                                bool addInputs)
++    {
++        batchSize_ = batchSize;
++        numTokensPerCore_ = numTokensPerCore;
++        outputDim0_ = outputDim0;
++        outputDim1_ = outputDim1;
++        outputDim2_ = outputDim2;
++        numSlices_ = numSlices;
++        offsetStart_ = offsetStart;
++        outputFullDim_ = outputFullDim;
++        addInputs_ = addInputs;
++
++        xGm_.SetGlobalBuffer((__gm__ X_T*)x);
++        w0Gm_.SetGlobalBuffer((__gm__ W_T*)weight0);
++        w1Gm_.SetGlobalBuffer((__gm__ W_T*)weight1);
++        w2Gm_.SetGlobalBuffer((__gm__ W_T*)weight2);
++        yGm_.SetGlobalBuffer((__gm__ Y_T*)y);
++        indicesGm_.SetGlobalBuffer((__gm__ int64_t*)indices, indicesSize);
++
++        pipe_->InitBuffer(inQueueX_, 1, NUM_ELEMENTS_PER_REPEAT * sizeof(X_T));
++        pipe_->InitBuffer(inQueueW_, BUFFER_NUM, W_IN_TILE_NUM_ELEMENTS * sizeof(W_T));
++        pipe_->InitBuffer(inQueueY_, BUFFER_NUM, Y_OUT_TILE_NUM_ELEMENTS * sizeof(Y_T));
++        pipe_->InitBuffer(outQueueY_, BUFFER_NUM, Y_OUT_TILE_NUM_ELEMENTS * sizeof(Y_T));
++        pipe_->InitBuffer(dupBufferX_, NUM_ELEMENTS_PER_REPEAT * sizeof(float));
++        pipe_->InitBuffer(tmpBufferW_, W_IN_TILE_NUM_ELEMENTS * sizeof(float));
++        pipe_->InitBuffer(inBufferY_, Y_OUT_TILE_NUM_ELEMENTS * sizeof(float));
++        pipe_->InitBuffer(tmpBufferY_, Y_OUT_TILE_NUM_ELEMENTS * sizeof(float));
++
++        numOutputElementsPerInputTile_ = BLOCK_REDUCE_NUM_REPEATS *
++                                         (NUM_ELEMENTS_PER_REPEAT / RANK);
++        numStreamInPerOutputTile_ = Y_OUT_TILE_NUM_ELEMENTS /
++                                    numOutputElementsPerInputTile_;
++    }
++
++    __aicore__ inline void Process()
++    {
++        int64_t startIdx = AscendC::GetBlockIdx() * numTokensPerCore_;
++        int64_t endIdx = startIdx + numTokensPerCore_;
++        if (endIdx > batchSize_) {
++            endIdx = batchSize_;
++        }
++        for (int64_t idx = startIdx; idx < endIdx; ++idx) {
++            reqLoRAIndex_ = indicesGm_.GetValue(idx);
++            if (reqLoRAIndex_ < 0) {
++                if (!addInputs_) {
++                    ZeroBaseSlices(idx);
++                }
++                continue;
++            }
++            for (currentSlice_ = 0; currentSlice_ < numSlices_; ++currentSlice_) {
++                SetSlice(idx);
++                CopyInX(idx);
++                int32_t numStreamOut = outputHiddenDim_ / Y_OUT_TILE_NUM_ELEMENTS;
++                for (int32_t i = 0; i < numStreamOut; ++i) {
++                    CopyInY(i);
++                    for (int32_t j = 0; j < numStreamInPerOutputTile_; ++j) {
++                        CopyInW(i * numStreamInPerOutputTile_ + j);
++                        Compute(j * numOutputElementsPerInputTile_);
++                    }
++                    FinalizeOutput();
++                    CopyOut(i);
++                }
++                ComputeLastIteration();
++            }
++        }
++    }
++
++private:
++    __aicore__ inline uint32_t SliceDim(uint32_t slice) const
++    {
++        return slice == 0 ? outputDim0_ : (slice == 1 ? outputDim1_ : outputDim2_);
++    }
++
++    __aicore__ inline uint32_t SliceOffset(uint32_t slice) const
++    {
++        if (slice == 0) {
++            return offsetStart_;
++        }
++        if (slice == 1) {
++            return offsetStart_ + outputDim0_;
++        }
++        return offsetStart_ + outputDim0_ + outputDim1_;
++    }
++
++    __aicore__ inline void SetSlice(int64_t idx)
++    {
++        outputHiddenDim_ = SliceDim(currentSlice_);
++        sliceOffset_ = SliceOffset(currentSlice_);
++        reqLoRAWeightOffset_ = reqLoRAIndex_ * RANK * outputHiddenDim_;
++        yOffset_ = outputFullDim_ * idx + sliceOffset_;
++    }
++
++    __aicore__ inline void ZeroBaseSlices(int64_t idx)
++    {
++        for (currentSlice_ = 0; currentSlice_ < numSlices_; ++currentSlice_) {
++            outputHiddenDim_ = SliceDim(currentSlice_);
++            sliceOffset_ = SliceOffset(currentSlice_);
++            yOffset_ = outputFullDim_ * idx + sliceOffset_;
++            int32_t fullTiles = outputHiddenDim_ / Y_OUT_TILE_NUM_ELEMENTS;
++            for (int32_t tile = 0; tile < fullTiles; ++tile) {
++                AscendC::LocalTensor<Y_T> yOut = outQueueY_.AllocTensor<Y_T>();
++                Duplicate(yOut, static_cast<Y_T>(0), Y_OUT_TILE_NUM_ELEMENTS);
++                outQueueY_.EnQue(yOut);
++                CopyOut(tile);
++            }
++            int32_t remaining = outputHiddenDim_ % Y_OUT_TILE_NUM_ELEMENTS;
++            if (remaining) {
++                AscendC::LocalTensor<Y_T> yOut = outQueueY_.AllocTensor<Y_T>();
++                Duplicate(yOut, static_cast<Y_T>(0), remaining);
++                outQueueY_.EnQue(yOut);
++                CopyOut(fullTiles, remaining);
++            }
++        }
++    }
++
++    __aicore__ inline void CopyInX(int64_t idx)
++    {
++        AscendC::LocalTensor<X_T> xLocal = inQueueX_.AllocTensor<X_T>();
++        uint64_t offset = (currentSlice_ * batchSize_ + idx) * RANK;
++        DataCopy(xLocal, xGm_[offset], RANK);
++        inQueueX_.EnQue(xLocal);
++        xLocal = inQueueX_.DeQue<X_T>();
++        AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
++        for (int32_t i = 0; i < NUM_ELEMENTS_PER_REPEAT; i += RANK) {
++            for (int32_t j = 0; j < RANK; ++j) {
++                xDup.SetValue(i + j, xLocal.GetValue(j));
++            }
++        }
++        inQueueX_.FreeTensor(xLocal);
++    }
++
++    __aicore__ inline void CopyInY(int32_t progress,
++                                    int32_t numElements = Y_OUT_TILE_NUM_ELEMENTS)
++    {
++        AscendC::LocalTensor<Y_T> yLocal = inQueueY_.AllocTensor<Y_T>();
++        DataCopy(yLocal, yGm_[yOffset_ + progress * Y_OUT_TILE_NUM_ELEMENTS],
++                 numElements);
++        inQueueY_.EnQue(yLocal);
++    }
++
++    __aicore__ inline void CopyInW(int32_t progress,
++                                    int32_t numElements = W_IN_TILE_NUM_ELEMENTS)
++    {
++        AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
++        uint64_t offset = reqLoRAWeightOffset_ + progress * W_IN_TILE_NUM_ELEMENTS;
++        if (currentSlice_ == 0) {
++            DataCopy(wLocal, w0Gm_[offset], numElements);
++        } else if (currentSlice_ == 1) {
++            DataCopy(wLocal, w1Gm_[offset], numElements);
++        } else {
++            DataCopy(wLocal, w2Gm_[offset], numElements);
++        }
++        inQueueW_.EnQue(wLocal);
++    }
++
++    __aicore__ inline void ComputeLastIteration()
++    {
++        int32_t remainingY = outputHiddenDim_ % Y_OUT_TILE_NUM_ELEMENTS;
++        if (remainingY == 0) {
++            return;
++        }
++        int32_t numStreamOut = outputHiddenDim_ / Y_OUT_TILE_NUM_ELEMENTS;
++        int32_t remainingW = remainingY * RANK;
++        int32_t completeTiles = remainingW / W_IN_TILE_NUM_ELEMENTS;
++        int32_t remainingWLast = remainingW % W_IN_TILE_NUM_ELEMENTS;
++        CopyInY(numStreamOut, remainingY);
++        int32_t outputIdx = 0;
++        for (; outputIdx < completeTiles; ++outputIdx) {
++            CopyInW(numStreamOut * numStreamInPerOutputTile_ + outputIdx);
++            Compute(outputIdx * numOutputElementsPerInputTile_);
++        }
++        if (remainingWLast != 0) {
++            CopyInW(numStreamOut * numStreamInPerOutputTile_ + completeTiles,
++                    remainingWLast);
++            int32_t lastRepeats = remainingWLast / NUM_ELEMENTS_PER_REPEAT;
++            int32_t pair16 = (lastRepeats * NUM_BLOCKS_PER_REPEAT +
++                              NUM_ELEMENTS_PER_REPEAT - 1) /
++                             NUM_ELEMENTS_PER_REPEAT;
++            int32_t pair32 = (pair16 + 1) / 2;
++            Compute(outputIdx * numOutputElementsPerInputTile_, lastRepeats,
++                    pair16, pair32);
++        }
++        FinalizeOutput(remainingY);
++        CopyOut(numStreamOut, remainingY);
++    }
++
++    __aicore__ inline void FinalizeOutput(
++        int32_t numElements = Y_OUT_TILE_NUM_ELEMENTS)
++    {
++        AscendC::LocalTensor<float> result = tmpBufferY_.Get<float>();
++        AscendC::LocalTensor<Y_T> yInput = inQueueY_.DeQue<Y_T>();
++        if (addInputs_) {
++            AscendC::LocalTensor<float> yInputFp32 = inBufferY_.Get<float>();
++            Cast(yInputFp32, yInput, AscendC::RoundMode::CAST_NONE, numElements);
++            AscendC::PipeBarrier<PIPE_V>();
++            Add(result, result, yInputFp32, numElements);
++            AscendC::PipeBarrier<PIPE_V>();
++        }
++        inQueueY_.FreeTensor(yInput);
++        AscendC::LocalTensor<Y_T> yOut = outQueueY_.AllocTensor<Y_T>();
++        Cast(yOut, result, AscendC::RoundMode::CAST_RINT, numElements);
++        AscendC::PipeBarrier<PIPE_V>();
++        outQueueY_.EnQue(yOut);
++    }
++
++    __aicore__ inline void Compute(
++        int32_t progress, int32_t blockRepeats = BLOCK_REDUCE_NUM_REPEATS,
++        int32_t pair16 = PAIR_REDUCE_NUM_REPEATS_16,
++        int32_t pair32 = PAIR_REDUCE_NUM_REPEATS_32)
++    {
++        AscendC::LocalTensor<float> result = tmpBufferY_.Get<float>();
++        AscendC::LocalTensor<float> xDup = dupBufferX_.Get<float>();
++        AscendC::LocalTensor<W_T> wLocal = inQueueW_.DeQue<W_T>();
++        AscendC::LocalTensor<float> wTmp = tmpBufferW_.Get<float>();
++        Cast(wTmp, wLocal, AscendC::RoundMode::CAST_NONE, MASK_COUNT,
++             blockRepeats, castParams_);
++        AscendC::PipeBarrier<PIPE_V>();
++        inQueueW_.FreeTensor(wLocal);
++        Mul(wTmp, xDup, wTmp, MASK_COUNT, blockRepeats, dotProductParams_);
++        AscendC::PipeBarrier<PIPE_V>();
++        BlockReduceSum(wTmp, wTmp, blockRepeats, MASK_COUNT,
++                       reduceSumParams_.dstRepStride,
++                       reduceSumParams_.srcBlkStride,
++                       reduceSumParams_.srcRepStride);
++        AscendC::PipeBarrier<PIPE_V>();
++        PairReduceSum(wTmp, wTmp, pair16, MASK_COUNT,
++                      reduceSumParams_.dstRepStride,
++                      reduceSumParams_.srcBlkStride,
++                      reduceSumParams_.srcRepStride);
++        AscendC::PipeBarrier<PIPE_V>();
++        PairReduceSum(result[progress], wTmp, pair32, MASK_COUNT,
++                      reduceSumParams_.dstRepStride,
++                      reduceSumParams_.srcBlkStride,
++                      reduceSumParams_.srcRepStride);
++        AscendC::PipeBarrier<PIPE_V>();
++    }
++
++    __aicore__ inline void CopyOut(int32_t progress,
++                                    int32_t numElements = Y_OUT_TILE_NUM_ELEMENTS)
++    {
++        AscendC::LocalTensor<Y_T> yOut = outQueueY_.DeQue<Y_T>();
++        DataCopy(yGm_[yOffset_ + progress * Y_OUT_TILE_NUM_ELEMENTS], yOut,
++                 numElements);
++        outQueueY_.FreeTensor(yOut);
++    }
++
++    AscendC::TPipe* pipe_;
++    AscendC::TQue<AscendC::QuePosition::VECIN, BUFFER_NUM> inQueueY_, inQueueW_;
++    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQueueX_;
++    AscendC::TQue<AscendC::QuePosition::VECOUT, BUFFER_NUM> outQueueY_;
++    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpBufferW_, dupBufferX_,
++        inBufferY_, tmpBufferY_;
++    AscendC::GlobalTensor<X_T> xGm_;
++    AscendC::GlobalTensor<W_T> w0Gm_, w1Gm_, w2Gm_;
++    AscendC::GlobalTensor<Y_T> yGm_;
++    AscendC::GlobalTensor<int64_t> indicesGm_;
++    uint32_t batchSize_, numTokensPerCore_, outputDim0_, outputDim1_, outputDim2_;
++    uint32_t numSlices_, offsetStart_, outputFullDim_, currentSlice_;
++    uint32_t outputHiddenDim_, sliceOffset_, numOutputElementsPerInputTile_;
++    uint32_t numStreamInPerOutputTile_;
++    int64_t reqLoRAIndex_;
++    uint64_t reqLoRAWeightOffset_, yOffset_;
++    bool addInputs_;
++    AscendC::UnaryRepeatParams castParams_ = {1, 1, 8, 4};
++    AscendC::UnaryRepeatParams reduceSumParams_ = {1, 1, 1, 8};
++    AscendC::BinaryRepeatParams dotProductParams_ = {1, 1, 1, 8, 0, 8};
++};
++
++#define FUSED_BGMV_EXPAND_TYPE_DECLARE(TYPE)                                                        \
++    extern "C" __global__ __aicore__ void fused_bgmv_expand3_##TYPE(                               \
++        __gm__ void* x, __gm__ void* weight0, __gm__ void* weight1, __gm__ void* weight2,           \
++        __gm__ void* indices, uint32_t indicesSize, __gm__ void* y, uint32_t batchSize,             \
++        uint32_t numTokensPerCore, uint32_t outputDim0, uint32_t outputDim1, uint32_t outputDim2,   \
++        uint32_t numSlices, uint32_t offsetStart, uint32_t outputFullDim, bool addInputs)            \
++    {                                                                                                \
++        AscendC::TPipe pipe;                                                                         \
++        FusedBGMVExpand3<TYPE> op(&pipe);                                                            \
++        op.Init(x, weight0, weight1, weight2, indices, indicesSize, y, batchSize,                    \
++                numTokensPerCore, outputDim0, outputDim1, outputDim2, numSlices,                    \
++                offsetStart, outputFullDim, addInputs);                                              \
++        op.Process();                                                                                \
++    }
++
++FUSED_BGMV_EXPAND_TYPE_DECLARE(half)
++#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
++FUSED_BGMV_EXPAND_TYPE_DECLARE(bfloat16_t)
++#endif
++
++namespace vllm_ascend {
++extern void fused_bgmv_expand3_impl(AscendType type, void* stream, void* x, void* weight0,
++                                    void* weight1, void* weight2, void* indices,
++                                    uint32_t indicesSize, void* y, uint32_t batchSize,
++                                    uint32_t numTokensPerCore, uint32_t outputDim0,
++                                    uint32_t outputDim1, uint32_t outputDim2,
++                                    uint32_t numSlices, uint32_t offsetStart,
++                                    uint32_t outputFullDim, bool addInputs)
++{
++    uint32_t blockDim = (batchSize + numTokensPerCore - 1) / numTokensPerCore;
++    if (type == AscendType::FP16) {
++        fused_bgmv_expand3_half<<<blockDim, nullptr, stream>>>(
++            x, weight0, weight1, weight2, indices, indicesSize, y, batchSize,
++            numTokensPerCore, outputDim0, outputDim1, outputDim2, numSlices,
++            offsetStart, outputFullDim, addInputs);
++    } else if (type == AscendType::BF16) {
++#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
++        fused_bgmv_expand3_bfloat16_t<<<blockDim, nullptr, stream>>>(
++            x, weight0, weight1, weight2, indices, indicesSize, y, batchSize,
++            numTokensPerCore, outputDim0, outputDim1, outputDim2, numSlices,
++            offsetStart, outputFullDim, addInputs);
++#endif
++    }
++}
++}  // namespace vllm_ascend
+diff --git a/csrc/kernels/fused_bgmv_shrink.cpp b/csrc/kernels/fused_bgmv_shrink.cpp
+new file mode 100644
+index 00000000..9bb4cc3c
+--- /dev/null
++++ b/csrc/kernels/fused_bgmv_shrink.cpp
+@@ -0,0 +1,190 @@
++/*
++ * Copyright (c) 2026 Huawei Technologies Co., Ltd. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#include "kernel_operator.h"
++#include "types.h"
++
++// Vector-core path for the latency-sensitive packed Q/K/V case. X is loaded
++// once per token and reused across as many as three LoRA A slices.
++template <typename scalar_t>
++class FusedBGMVShrink3 {
++public:
++    using X_T = scalar_t;
++    using W_T = scalar_t;
++    using Y_T = float;
++
++    static constexpr uint64_t TILE_LENGTH = 11776;
++
++    __aicore__ inline FusedBGMVShrink3(AscendC::TPipe* pipe) : pipe_(pipe) {}
++
++    __aicore__ inline void Init(__gm__ void* x, __gm__ void* weight0, __gm__ void* weight1,
++                                __gm__ void* weight2, __gm__ void* indices, uint32_t indicesSize,
++                                __gm__ void* y, uint32_t batchSize, uint32_t numTokensPerCore,
++                                uint32_t inputHiddenDim, uint32_t maxLoRARank,
++                                uint32_t numSlices, float scale)
++    {
++        batchSize_ = batchSize;
++        numTokensPerCore_ = numTokensPerCore;
++        inputHiddenDim_ = inputHiddenDim;
++        maxLoRARank_ = maxLoRARank;
++        numSlices_ = numSlices;
++        scale_ = scale;
++        singleLoRAWeightLen_ = inputHiddenDim_ * maxLoRARank_;
++
++        xGm_.SetGlobalBuffer((__gm__ X_T*)x);
++        w0Gm_.SetGlobalBuffer((__gm__ W_T*)weight0);
++        w1Gm_.SetGlobalBuffer((__gm__ W_T*)weight1);
++        w2Gm_.SetGlobalBuffer((__gm__ W_T*)weight2);
++        indicesGm_.SetGlobalBuffer((__gm__ int64_t*)indices, indicesSize);
++        yOutGm_.SetGlobalBuffer((__gm__ Y_T*)y);
++
++        pipe_->InitBuffer(inQueueX_, 1, TILE_LENGTH * sizeof(X_T));
++        pipe_->InitBuffer(inQueueW_, 1, TILE_LENGTH * sizeof(W_T));
++        pipe_->InitBuffer(tmpBufferX_, TILE_LENGTH * sizeof(float));
++        pipe_->InitBuffer(tmpBufferW_, TILE_LENGTH * sizeof(float));
++        pipe_->InitBuffer(outQueueY_, 1, maxLoRARank_ * sizeof(Y_T));
++        pipe_->InitBuffer(outBufferY_, maxLoRARank_ * sizeof(float));
++    }
++
++    __aicore__ inline void Process()
++    {
++        int64_t startIdx = AscendC::GetBlockIdx() * numTokensPerCore_;
++        int64_t endIdx = startIdx + numTokensPerCore_;
++        if (endIdx > batchSize_) {
++            endIdx = batchSize_;
++        }
++        for (int64_t idx = startIdx; idx < endIdx; ++idx) {
++            reqLoRAIndex_ = indicesGm_.GetValue(idx);
++            if (reqLoRAIndex_ < 0) {
++                continue;
++            }
++            reqLoRAWeightOffset_ = reqLoRAIndex_ * singleLoRAWeightLen_;
++            CopyInX(idx);
++            for (currentSlice_ = 0; currentSlice_ < numSlices_; ++currentSlice_) {
++                ComputeSlice();
++                ScaleOutput();
++                CopyOut(idx);
++            }
++        }
++    }
++
++private:
++    __aicore__ inline void CopyInX(int64_t idx)
++    {
++        AscendC::LocalTensor<X_T> xLocal = inQueueX_.AllocTensor<X_T>();
++        DataCopy(xLocal, xGm_[inputHiddenDim_ * idx], inputHiddenDim_);
++        inQueueX_.EnQue(xLocal);
++        xLocal = inQueueX_.DeQue<X_T>();
++        AscendC::LocalTensor<float> xTmp = tmpBufferX_.Get<float>();
++        Cast(xTmp, xLocal, AscendC::RoundMode::CAST_NONE, inputHiddenDim_);
++        AscendC::PipeBarrier<PIPE_V>();
++        inQueueX_.FreeTensor(xLocal);
++    }
++
++    __aicore__ inline void CopyInW(int32_t rowIdx)
++    {
++        uint64_t offset = reqLoRAWeightOffset_ + rowIdx * inputHiddenDim_;
++        AscendC::LocalTensor<W_T> wLocal = inQueueW_.AllocTensor<W_T>();
++        if (currentSlice_ == 0) {
++            DataCopy(wLocal, w0Gm_[offset], inputHiddenDim_);
++        } else if (currentSlice_ == 1) {
++            DataCopy(wLocal, w1Gm_[offset], inputHiddenDim_);
++        } else {
++            DataCopy(wLocal, w2Gm_[offset], inputHiddenDim_);
++        }
++        inQueueW_.EnQue(wLocal);
++    }
++
++    __aicore__ inline void ComputeSlice()
++    {
++        AscendC::LocalTensor<float> yLocal = outBufferY_.Get<float>();
++        AscendC::LocalTensor<float> xTmp = tmpBufferX_.Get<float>();
++        AscendC::LocalTensor<float> wTmp = tmpBufferW_.Get<float>();
++        for (int32_t row = 0; row < maxLoRARank_; ++row) {
++            CopyInW(row);
++            AscendC::LocalTensor<W_T> wLocal = inQueueW_.DeQue<W_T>();
++            Cast(wTmp, wLocal, AscendC::RoundMode::CAST_NONE, inputHiddenDim_);
++            AscendC::PipeBarrier<PIPE_V>();
++            inQueueW_.FreeTensor(wLocal);
++            Mul(wTmp, xTmp, wTmp, inputHiddenDim_);
++            AscendC::PipeBarrier<PIPE_V>();
++            ReduceSum<float>(wTmp, wTmp, wTmp, inputHiddenDim_);
++            AscendC::PipeBarrier<PIPE_V>();
++            yLocal.SetValue(row, wTmp.GetValue(0));
++        }
++    }
++
++    __aicore__ inline void ScaleOutput()
++    {
++        AscendC::LocalTensor<float> yLocal = outBufferY_.Get<float>();
++        AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.AllocTensor<Y_T>();
++        Muls(yOutLocal, yLocal, scale_, maxLoRARank_);
++        AscendC::PipeBarrier<PIPE_V>();
++        outQueueY_.EnQue(yOutLocal);
++    }
++
++    __aicore__ inline void CopyOut(int64_t idx)
++    {
++        AscendC::LocalTensor<Y_T> yOutLocal = outQueueY_.DeQue<Y_T>();
++        uint64_t offset = (currentSlice_ * batchSize_ + idx) * maxLoRARank_;
++        DataCopy(yOutGm_[offset], yOutLocal, maxLoRARank_);
++        outQueueY_.FreeTensor(yOutLocal);
++    }
++
++    AscendC::TPipe* pipe_;
++    AscendC::TQue<AscendC::QuePosition::VECIN, 1> inQueueX_, inQueueW_;
++    AscendC::TQue<AscendC::QuePosition::VECOUT, 1> outQueueY_;
++    AscendC::TBuf<AscendC::QuePosition::VECCALC> tmpBufferX_, tmpBufferW_, outBufferY_;
++    AscendC::GlobalTensor<X_T> xGm_;
++    AscendC::GlobalTensor<W_T> w0Gm_, w1Gm_, w2Gm_;
++    AscendC::GlobalTensor<int64_t> indicesGm_;
++    AscendC::GlobalTensor<Y_T> yOutGm_;
++    uint32_t batchSize_, numTokensPerCore_, inputHiddenDim_, maxLoRARank_, numSlices_;
++    uint32_t singleLoRAWeightLen_, currentSlice_;
++    int64_t reqLoRAIndex_;
++    uint64_t reqLoRAWeightOffset_;
++    float scale_;
++};
++
++#define FUSED_BGMV_SHRINK_TYPE_DECLARE(TYPE)                                                        \
++    extern "C" __global__ __aicore__ void fused_bgmv_shrink3_##TYPE(                               \
++        __gm__ void* x, __gm__ void* weight0, __gm__ void* weight1, __gm__ void* weight2,           \
++        __gm__ void* indices, uint32_t indicesSize, __gm__ void* y, uint32_t batchSize,             \
++        uint32_t numTokensPerCore, uint32_t inputHiddenDim, uint32_t maxLoRARank,                   \
++        uint32_t numSlices, float scale)                                                             \
++    {                                                                                                \
++        AscendC::TPipe pipe;                                                                         \
++        FusedBGMVShrink3<TYPE> op(&pipe);                                                            \
++        op.Init(x, weight0, weight1, weight2, indices, indicesSize, y, batchSize,                    \
++                numTokensPerCore, inputHiddenDim, maxLoRARank, numSlices, scale);                    \
++        op.Process();                                                                                \
++    }
++
++FUSED_BGMV_SHRINK_TYPE_DECLARE(half)
++#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
++FUSED_BGMV_SHRINK_TYPE_DECLARE(bfloat16_t)
++#endif
++
++namespace vllm_ascend {
++extern void fused_bgmv_shrink3_impl(AscendType type, void* stream, void* x, void* weight0,
++                                    void* weight1, void* weight2, void* indices,
++                                    uint32_t indicesSize, void* y, uint32_t batchSize,
++                                    uint32_t numTokensPerCore, uint32_t inputHiddenDim,
++                                    uint32_t maxLoRARank, uint32_t numSlices, float scale)
++{
++    uint32_t blockDim = (batchSize + numTokensPerCore - 1) / numTokensPerCore;
++    if (type == AscendType::FP16) {
++        fused_bgmv_shrink3_half<<<blockDim, nullptr, stream>>>(
++            x, weight0, weight1, weight2, indices, indicesSize, y, batchSize,
++            numTokensPerCore, inputHiddenDim, maxLoRARank, numSlices, scale);
++    } else if (type == AscendType::BF16) {
++#if !defined(__CCE_AICORE__) || (__CCE_AICORE__ >= 220)
++        fused_bgmv_shrink3_bfloat16_t<<<blockDim, nullptr, stream>>>(
++            x, weight0, weight1, weight2, indices, indicesSize, y, batchSize,
++            numTokensPerCore, inputHiddenDim, maxLoRARank, numSlices, scale);
++#endif
++    }
++}
++}  // namespace vllm_ascend
+diff --git a/csrc/ops.h b/csrc/ops.h
+index 1d6e076a..81337c8a 100644
+--- a/csrc/ops.h
++++ b/csrc/ops.h
+@@ -52,6 +52,13 @@ namespace vllm_ascend {
+         uint32_t lora_rank,
+         float scale);
+ 
++  extern void fused_bgmv_shrink3_impl(
++        AscendType type, void *stream, void *x, void *weight0,
++        void *weight1, void *weight2, void *indices, uint32_t indices_size,
++        void *y, uint32_t batch_size, uint32_t num_tokens_per_core,
++        uint32_t input_hidden_dim, uint32_t lora_rank,
++        uint32_t num_slices, float scale);
++
+     extern void bgmv_expand_impl(
+         AscendType type,
+         void *stream,
+@@ -68,6 +75,14 @@ namespace vllm_ascend {
+         uint32_t slice_offset,
+         uint32_t output_full_dim);
+ 
++    extern void fused_bgmv_expand3_impl(
++        AscendType type, void *stream, void *x, void *weight0,
++        void *weight1, void *weight2, void *indices, uint32_t indices_size,
++        void *y, uint32_t batch_size, uint32_t num_tokens_per_core,
++        uint32_t output_dim0, uint32_t output_dim1, uint32_t output_dim2,
++        uint32_t num_slices, uint32_t offset_start,
++        uint32_t output_full_dim, bool add_inputs);
++
+     extern void sgmv_shrink_impl(
+         AscendType type,
+         void *stream,
+diff --git a/csrc/torch_binding.cpp b/csrc/torch_binding.cpp
+index 627bc4e6..0d096e16 100644
+--- a/csrc/torch_binding.cpp
++++ b/csrc/torch_binding.cpp
+@@ -503,6 +503,121 @@ at::Tensor bgmv_expand(at::Tensor &x, at::Tensor &weight, at::Tensor &indices, a
+     return y_out;
+ }
+ 
++void fused_bgmv_shrink3(at::Tensor &x, at::Tensor &weight0,
++                        at::Tensor &weight1, at::Tensor &weight2,
++                        at::Tensor &indices, at::Tensor &output,
++                        int64_t num_slices, double scale)
++{
++    at::ScalarType scalar_type = x.scalar_type();
++    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16,
++                "fused_bgmv_shrink3 only supports FP16 and BF16");
++    TORCH_CHECK(x.dim() == 2 && output.dim() == 3,
++                "x and output must be [M,K] and [S,M,R]");
++    TORCH_CHECK(num_slices >= 1 && num_slices <= 3,
++                "fused_bgmv_shrink3 supports one to three slices");
++    TORCH_CHECK(output.size(0) >= num_slices && output.size(1) == x.size(0),
++                "output shape does not match x or num_slices");
++    TORCH_CHECK(indices.dim() == 1 && indices.size(0) == x.size(0),
++                "indices must have one entry per token");
++    TORCH_CHECK(x.size(1) <= 11776 && x.size(1) % 16 == 0,
++                "fused vector shrink requires aligned K <= 11776");
++    TORCH_CHECK(output.size(2) == 32,
++                "fused vector shrink currently supports rank 32");
++
++    int batch_size = x.size(0);
++    int indices_size = indices.size(0);
++    int input_hidden_dim = x.size(1);
++    int lora_rank = output.size(2);
++    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
++    at_npu::native::OpCommand cmd;
++    cmd.Name("fused_bgmv_shrink3");
++    cmd.SetCustomHandler([scalar_type, stream, x_ptr = x.data_ptr(),
++                          weight0_ptr = weight0.data_ptr(),
++                          weight1_ptr = weight1.data_ptr(),
++                          weight2_ptr = weight2.data_ptr(),
++                          indices_ptr = indices.data_ptr(), indices_size,
++                          output_ptr = output.data_ptr(), batch_size,
++                          input_hidden_dim, lora_rank, num_slices,
++                          scale_f = static_cast<float>(scale)]() -> int {
++        auto dtype = get_dtype_from_torch(scalar_type);
++        int device_id = 0;
++        int64_t aiv_num = 0;
++        TORCH_CHECK(aclGetDeviceCapability(device_id,
++                    ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
++        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
++        fused_bgmv_shrink3_impl(
++            dtype, stream, x_ptr, weight0_ptr, weight1_ptr, weight2_ptr,
++            indices_ptr, indices_size, output_ptr, batch_size,
++            num_tokens_per_core, input_hidden_dim, lora_rank, num_slices,
++            scale_f);
++        return 0;
++    });
++    cmd.Run();
++}
++
++void fused_bgmv_expand3(at::Tensor &x, at::Tensor &weight0,
++                        at::Tensor &weight1, at::Tensor &weight2,
++                        at::Tensor &indices, at::Tensor &output,
++                        at::IntArrayRef output_slices,
++                        int64_t offset_start, bool add_inputs)
++{
++    at::ScalarType scalar_type = output.scalar_type();
++    TORCH_CHECK(scalar_type == torch::kHalf || scalar_type == torch::kBFloat16,
++                "fused_bgmv_expand3 only supports FP16 and BF16");
++    TORCH_CHECK(x.scalar_type() == torch::kFloat && x.dim() == 3,
++                "x must be FP32 [S,M,R]");
++    TORCH_CHECK(output.dim() == 2 && x.size(1) == output.size(0),
++                "output must be [M,N] and match x tokens");
++    TORCH_CHECK(output_slices.size() >= 1 && output_slices.size() <= 3,
++                "fused_bgmv_expand3 supports one to three slices");
++    TORCH_CHECK(x.size(0) >= static_cast<int64_t>(output_slices.size()) &&
++                x.size(2) == 32,
++                "fused vector expand currently supports rank 32");
++    int64_t covered = offset_start;
++    for (int64_t size : output_slices) {
++        TORCH_CHECK(size >= 0, "output slice sizes must be non-negative");
++        covered += size;
++    }
++    TORCH_CHECK(offset_start >= 0 && covered <= output.size(1),
++                "output slices exceed the output tensor");
++    TORCH_CHECK(indices.dim() == 1 && indices.size(0) == x.size(1),
++                "indices must have one entry per token");
++
++    uint32_t dims[3] = {0, 0, 0};
++    for (size_t i = 0; i < output_slices.size(); ++i) {
++        dims[i] = output_slices[i];
++    }
++    int batch_size = x.size(1);
++    int indices_size = indices.size(0);
++    int num_slices = output_slices.size();
++    int output_full_dim = output.size(1);
++    aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
++    at_npu::native::OpCommand cmd;
++    cmd.Name("fused_bgmv_expand3");
++    cmd.SetCustomHandler([scalar_type, stream, x_ptr = x.data_ptr(),
++                          weight0_ptr = weight0.data_ptr(),
++                          weight1_ptr = weight1.data_ptr(),
++                          weight2_ptr = weight2.data_ptr(),
++                          indices_ptr = indices.data_ptr(), indices_size,
++                          output_ptr = output.data_ptr(), batch_size, dims,
++                          num_slices, offset_start, output_full_dim,
++                          add_inputs]() -> int {
++        auto dtype = get_dtype_from_torch(scalar_type);
++        int device_id = 0;
++        int64_t aiv_num = 0;
++        TORCH_CHECK(aclGetDeviceCapability(device_id,
++                    ACL_DEVICE_INFO_VECTOR_CORE_NUM, &aiv_num) == ACL_SUCCESS);
++        int num_tokens_per_core = (batch_size + aiv_num - 1) / aiv_num;
++        fused_bgmv_expand3_impl(
++            dtype, stream, x_ptr, weight0_ptr, weight1_ptr, weight2_ptr,
++            indices_ptr, indices_size, output_ptr, batch_size,
++            num_tokens_per_core, dims[0], dims[1], dims[2], num_slices,
++            offset_start, output_full_dim, add_inputs);
++        return 0;
++    });
++    cmd.Run();
++}
++
+ void sgmv_shrink(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
+                  at::Tensor &y, double scale)
+ {
+@@ -2202,6 +2317,19 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
+         "            int slice_offset, int slice_size) -> Tensor");
+     ops.impl("bgmv_expand", torch::kPrivateUse1, &vllm_ascend::bgmv_expand);
+ 
++    ops.def(
++        "fused_bgmv_shrink3(Tensor x, Tensor weight0, Tensor weight1, Tensor weight2,"
++        "                   Tensor indices, Tensor! output, int num_slices, float scale) -> ()");
++    ops.impl("fused_bgmv_shrink3", torch::kPrivateUse1,
++             &vllm_ascend::fused_bgmv_shrink3);
++
++    ops.def(
++        "fused_bgmv_expand3(Tensor x, Tensor weight0, Tensor weight1, Tensor weight2,"
++        "                   Tensor indices, Tensor! output, int[] output_slices,"
++        "                   int offset_start, bool add_inputs) -> ()");
++    ops.impl("fused_bgmv_expand3", torch::kPrivateUse1,
++             &vllm_ascend::fused_bgmv_expand3);
++
+     ops.def("sgmv_shrink(Tensor! x, Tensor! weight, Tensor! lora_indices, Tensor! seq_len, Tensor! y, float scale) -> ()");
+     ops.impl("sgmv_shrink", torch::kPrivateUse1, &vllm_ascend::sgmv_shrink);
+ 
+diff --git a/csrc/torch_binding_meta.cpp b/csrc/torch_binding_meta.cpp
+index faf18de4..7c7baefd 100644
+--- a/csrc/torch_binding_meta.cpp
++++ b/csrc/torch_binding_meta.cpp
+@@ -58,6 +58,18 @@ at::Tensor bgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &indic
+     return y_out;
+ }
+ 
++void fused_bgmv_shrink3_meta(
++    at::Tensor &x, at::Tensor &weight0, at::Tensor &weight1,
++    at::Tensor &weight2, at::Tensor &indices, at::Tensor &output,
++    int64_t num_slices, double scale) {
++}
++
++void fused_bgmv_expand3_meta(
++    at::Tensor &x, at::Tensor &weight0, at::Tensor &weight1,
++    at::Tensor &weight2, at::Tensor &indices, at::Tensor &output,
++    at::IntArrayRef output_slices, int64_t offset_start, bool add_inputs) {
++}
++
+ at::Tensor sgmv_expand_meta(at::Tensor &x, at::Tensor &weight, at::Tensor &lora_indices, at::Tensor &seq_len,
+                         at::Tensor &y, int64_t slice_offset, int64_t slice_size) {
+     at::Tensor y_out = at::empty_like(y);
+@@ -1661,6 +1673,8 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
+     ops.impl("get_masked_input_and_mask", &vllm_ascend::meta::get_masked_input_and_mask_meta);
+     // Bgmv expand
+     ops.impl("bgmv_expand", &vllm_ascend::meta::bgmv_expand_meta);
++    ops.impl("fused_bgmv_shrink3", &vllm_ascend::meta::fused_bgmv_shrink3_meta);
++    ops.impl("fused_bgmv_expand3", &vllm_ascend::meta::fused_bgmv_expand3_meta);
+     // Sgmv expand
+     ops.impl("sgmv_expand", &vllm_ascend::meta::sgmv_expand_meta);
+     // MLA preprocess
+diff --git a/docs/source/user_guide/feature_guide/lora.md b/docs/source/user_guide/feature_guide/lora.md
+index 88e813ad..014cefab 100644
+--- a/docs/source/user_guide/feature_guide/lora.md
++++ b/docs/source/user_guide/feature_guide/lora.md
+@@ -25,4 +25,56 @@ vllm serve meta-llama/Llama-2-7b \
+ 
+ ## Custom LoRA Operators
+ 
+-We have implemented LoRA-related AscendC operators, such as bgmv_shrink, bgmv_expand, sgmv_shrink and sgmv_expand. You can find them under the "csrc/kernels" directory of [vllm-ascend repo](https://github.com/vllm-project/vllm-ascend/tree/main/csrc/kernels).
++vllm-ascend provides two dense LoRA backends:
++
++- `legacy` uses the existing `bgmv_shrink`, `bgmv_expand`, `sgmv_shrink`, and
++  `sgmv_expand` AscendC operators.
++- `grouped` orders token rows by the resident LoRA slot and uses Ascend grouped
++  matmul for the A and B projections. It supports FP16 and BF16, Base/LoRA
++  mixtures, multiple resident adapters, arbitrary legal vLLM rank, packed
++  linear slices, embeddings, and logits. MoE expert LoRA is not included.
++
++For latency-sensitive rank-32 packed QKV projections, the grouped backend also
++has a fused Vector Core path. One launch processes up to three unequal slices,
++loads the activation once, skips Base rows in the kernel, and supports both
++in-place accumulation and overwrite. Other shapes keep using grouped GMM or
++fall back to the legacy operators.
++
++Select the backend before starting the service:
++
++```shell
++export VLLM_ASCEND_LORA_KERNEL=auto  # auto, grouped, or legacy
++```
++
++`auto` is the default. It uses only shapes that are at least 5% faster in the
++offline dispatch table and falls back to legacy for every other shape.
++`grouped` forces the new path for correctness testing and benchmarking.
++`legacy` is the immediate rollback option and requires no model or API change.
++
++The initial Ascend 910B2 evidence covers rank-32 QKV decode shapes: BF16 token
++buckets 1 through 64 and FP16 token buckets 1 through 256. vLLM compiles one
++dynamic backbone before deriving the fixed-size FULL ACL Graphs, so the graph's
++operator topology cannot depend on the example token count used for that
++compilation. The fused QKV decision therefore uses only capture-stable dtype,
++rank, dimension buckets, and slice count; it deliberately excludes token count
++and the request's adapter distribution. The same kernel is safe for larger
++prefill inputs, but those sizes are not included in the decode speedup claim.
++
++The grouped metadata and output buffers have fixed capacities, so layers reuse
++the same mapping during eager execution and ACL Graph capture/replay. LoRA slot
++`-1` is Base: Base rows are placed after grouped rows and excluded by the GMM
++group list, so they neither access a LoRA weight nor require a zero-weight
++replica.
++
++To regenerate dispatch evidence on an idle NPU, run:
++
++```shell
++python benchmarks/lora/benchmark_grouped_lora.py \
++  --tokens 1 4 8 16 32 64 256 2048 --rank 32 \
++  --hidden-size 2048 --output-slices 4096 512 512 \
++  --json-output grouped_lora_results.json
++```
++
++The JSON reports shrink, expand, and combined latency for legacy, grouped GMM,
++and the fused path. A dispatch entry is valid only when both fused phases are
++at least 5% faster than their legacy counterparts.
+diff --git a/tests/e2e/nightly/single_node/ops/singlecard_ops/test_grouped_lora.py b/tests/e2e/nightly/single_node/ops/singlecard_ops/test_grouped_lora.py
+new file mode 100644
+index 00000000..c8c0569b
+--- /dev/null
++++ b/tests/e2e/nightly/single_node/ops/singlecard_ops/test_grouped_lora.py
+@@ -0,0 +1,293 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import pytest
++import torch
++
++from vllm_ascend.lora.grouped_lora import (
++    GroupedLoRAMetadata,
++    lora_expand,
++    lora_shrink,
++)
++from vllm_ascend.lora.lora_ops import (
++    fused_bgmv_expand3,
++    fused_bgmv_shrink3,
++)
++
++LEGAL_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
++TOKEN_COUNTS = (1, 4, 8, 16, 32, 64, 256, 2048)
++
++
++def _reference(
++    x: torch.Tensor,
++    a_weights: list[torch.Tensor],
++    b_weights: list[torch.Tensor],
++    slots: list[int],
++    scale: float,
++    base: torch.Tensor,
++    output_slices: list[int],
++    add_inputs: bool,
++    offset_start: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    shrink = torch.zeros(
++        len(a_weights), x.size(0), a_weights[0].size(-2), dtype=torch.float32
++    )
++    output = base.clone()
++    offset = offset_start
++    for slice_idx, output_size in enumerate(output_slices):
++        if not add_inputs:
++            output[:, offset : offset + output_size].zero_()
++        for row, slot in enumerate(slots):
++            if slot < 0:
++                continue
++            shrink[slice_idx, row] = (
++                x[row].float() @ a_weights[slice_idx][slot, 0].float().T
++            ) * scale
++            output[row, offset : offset + output_size] += (
++                shrink[slice_idx, row]
++                @ b_weights[slice_idx][slot, 0].float().T
++            ).to(output.dtype)
++        offset += output_size
++    return shrink, output
++
++
++def _run_case(
++    dtype: torch.dtype,
++    rank: int,
++    num_tokens: int,
++    slots: list[int],
++    output_slices: list[int],
++    add_inputs: bool,
++    offset_start: int = 0,
++    max_loras: int | None = None,
++):
++    torch.manual_seed(7)
++    max_loras = max_loras or max(5, max(slots, default=-1) + 1)
++    hidden_size = max(17, rank + 3)
++    x = (torch.randn(num_tokens, hidden_size) * 0.1).to(dtype)
++    a_weights = [
++        (torch.randn(max_loras, 1, rank, hidden_size) * 0.02).to(dtype)
++        for _ in output_slices
++    ]
++    b_weights = [
++        (torch.randn(max_loras, 1, output_size, rank) * 0.02).to(dtype)
++        for output_size in output_slices
++    ]
++    total_output = sum(output_slices) + 7
++    base = torch.randn(num_tokens, total_output).to(dtype)
++    shrink_ref, output_ref = _reference(
++        x,
++        a_weights,
++        b_weights,
++        slots,
++        0.5,
++        base,
++        output_slices,
++        add_inputs,
++        offset_start,
++    )
++
++    metadata = GroupedLoRAMetadata.make(num_tokens, max_loras, "npu")
++    metadata.prepare(slots)
++    x_npu = x.npu()
++    a_npu = [weight.npu() for weight in a_weights]
++    b_npu = [weight.npu() for weight in b_weights]
++    shrink_npu = torch.empty(
++        len(output_slices), num_tokens, rank, dtype=torch.float32, device="npu"
++    )
++    output_npu = base.npu()
++    op_args = metadata.op_args(num_tokens)
++    lora_shrink(x_npu, a_npu, *op_args, shrink_npu, 0.5)
++    lora_expand(
++        shrink_npu,
++        b_npu,
++        *op_args,
++        output_npu,
++        output_slices,
++        offset_start,
++        add_inputs,
++    )
++    torch.npu.synchronize()
++
++    shrink_atol = 1e-3 if dtype == torch.float16 else 1e-2
++    torch.testing.assert_close(
++        shrink_npu.cpu(), shrink_ref, atol=shrink_atol, rtol=shrink_atol
++    )
++    torch.testing.assert_close(
++        output_npu.cpu(), output_ref, atol=1e-2, rtol=1e-2
++    )
++
++
++@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
++@pytest.mark.parametrize("rank", LEGAL_RANKS)
++def test_all_legal_ranks(dtype, rank):
++    _run_case(dtype, rank, 8, [-1, 0, 2, 0, 2, -1, 0, 2], [37], True)
++
++
++@pytest.mark.parametrize("num_tokens", TOKEN_COUNTS)
++def test_token_buckets(num_tokens):
++    slots = [-1 if row % 7 == 0 else (row % 5) for row in range(num_tokens)]
++    _run_case(torch.float16, 32, num_tokens, slots, [31], True)
++
++
++@pytest.mark.parametrize("max_loras", (1, 2, 5, 8, 16))
++def test_max_loras(max_loras):
++    slots = [-1 if row % 5 == 0 else row % max_loras for row in range(16)]
++    _run_case(
++        torch.bfloat16,
++        16,
++        16,
++        slots,
++        [23, 11],
++        True,
++        max_loras=max_loras,
++    )
++
++
++@pytest.mark.parametrize("add_inputs", (True, False))
++@pytest.mark.parametrize(
++    "slots",
++    (
++        [-1] * 16,
++        [3] * 16,
++        [0, 1, 2, 3, 4] * 3 + [-1],
++        [0] * 13 + [4, -1, -1],
++    ),
++)
++def test_mixed_distributions_and_unequal_qkv(slots, add_inputs):
++    _run_case(torch.float16, 32, 16, slots, [61, 17, 9], add_inputs, 3)
++
++
++def test_full_graph_replays_mixed_then_all_base_without_branching():
++    num_tokens, hidden_size, rank, max_loras = 16, 128, 32, 5
++    metadata = GroupedLoRAMetadata.make(num_tokens, max_loras, "npu")
++    metadata.prepare([row % max_loras for row in range(num_tokens)])
++    x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device="npu")
++    a_weights = [
++        torch.randn(
++            max_loras, 1, rank, hidden_size, dtype=torch.bfloat16, device="npu"
++        )
++        * 0.01
++    ]
++    b_weights = [
++        torch.randn(max_loras, 1, 64, rank, dtype=torch.bfloat16, device="npu")
++        * 0.01
++    ]
++    shrink = torch.empty(1, num_tokens, rank, dtype=torch.float32, device="npu")
++    output = torch.zeros(num_tokens, 64, dtype=torch.bfloat16, device="npu")
++    graph = torch.npu.NPUGraph()
++    with torch.npu.graph(
++        graph, capture_error_mode="thread_local", auto_dispatch_capture=True
++    ):
++        op_args = metadata.op_args(num_tokens)
++        lora_shrink(x, a_weights, *op_args, shrink, 1.0)
++        lora_expand(shrink, b_weights, *op_args, output, [64], 0, False)
++
++    graph.replay()
++    torch.npu.synchronize()
++    assert torch.count_nonzero(output).item() > 0
++
++    metadata.prepare([-1] * num_tokens)
++    output.fill_(7)
++    graph.replay()
++    torch.npu.synchronize()
++    torch.testing.assert_close(output.cpu(), torch.zeros_like(output.cpu()))
++
++
++@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
++@pytest.mark.parametrize("add_inputs", (True, False))
++def test_fused_rank32_unequal_qkv(dtype, add_inputs):
++    torch.manual_seed(11)
++    tokens, hidden_size, rank, max_loras = 16, 128, 32, 5
++    output_slices = [64, 32, 16]
++    slots = [-1, 0, 3, 0, 1, 3, -1, 4, 0, 0, 3, 1, 4, -1, 0, 3]
++    x = (torch.randn(tokens, hidden_size) * 0.1).to(dtype)
++    a_weights = [
++        (torch.randn(max_loras, 1, rank, hidden_size) * 0.02).to(dtype)
++        for _ in output_slices
++    ]
++    b_weights = [
++        (torch.randn(max_loras, 1, size, rank) * 0.02).to(dtype)
++        for size in output_slices
++    ]
++    base = torch.randn(tokens, sum(output_slices) + 9).to(dtype)
++    shrink_ref, output_ref = _reference(
++        x,
++        a_weights,
++        b_weights,
++        slots,
++        0.5,
++        base,
++        output_slices,
++        add_inputs,
++        5,
++    )
++
++    indices = torch.tensor(slots, dtype=torch.long, device="npu")
++    x_npu = x.npu()
++    a_npu = [weight.npu() for weight in a_weights]
++    b_npu = [weight.npu() for weight in b_weights]
++    shrink_npu = torch.empty(3, tokens, rank, dtype=torch.float32, device="npu")
++    output_npu = base.npu()
++    fused_bgmv_shrink3(x_npu, a_npu, shrink_npu, indices, 0.5)
++    fused_bgmv_expand3(
++        shrink_npu,
++        b_npu,
++        output_npu,
++        indices,
++        output_slices,
++        5,
++        add_inputs,
++    )
++    torch.npu.synchronize()
++
++    active_rows = torch.tensor([slot >= 0 for slot in slots])
++    shrink_atol = 1e-3 if dtype == torch.float16 else 1e-2
++    torch.testing.assert_close(
++        shrink_npu.cpu()[:, active_rows],
++        shrink_ref[:, active_rows],
++        atol=shrink_atol,
++        rtol=shrink_atol,
++    )
++    torch.testing.assert_close(
++        output_npu.cpu(), output_ref, atol=1e-2, rtol=1e-2
++    )
++
++
++def test_fused_full_graph_replays_mixed_then_all_base():
++    tokens, hidden_size, rank, max_loras = 16, 128, 32, 5
++    indices = torch.tensor(
++        [row % max_loras for row in range(tokens)],
++        dtype=torch.long,
++        device="npu",
++    )
++    x = torch.randn(tokens, hidden_size, dtype=torch.bfloat16, device="npu")
++    a_weights = [
++        torch.randn(
++            max_loras, 1, rank, hidden_size, dtype=torch.bfloat16, device="npu"
++        )
++        * 0.01
++    ]
++    b_weights = [
++        torch.randn(max_loras, 1, 64, rank, dtype=torch.bfloat16, device="npu")
++        * 0.01
++    ]
++    shrink = torch.empty(1, tokens, rank, dtype=torch.float32, device="npu")
++    output = torch.zeros(tokens, 64, dtype=torch.bfloat16, device="npu")
++    graph = torch.npu.NPUGraph()
++    with torch.npu.graph(
++        graph, capture_error_mode="thread_local", auto_dispatch_capture=True
++    ):
++        fused_bgmv_shrink3(x, a_weights, shrink, indices, 1.0)
++        fused_bgmv_expand3(
++            shrink, b_weights, output, indices, [64], 0, False
++        )
++
++    graph.replay()
++    torch.npu.synchronize()
++    assert torch.count_nonzero(output).item() > 0
++
++    indices.fill_(-1)
++    output.fill_(7)
++    graph.replay()
++    torch.npu.synchronize()
++    torch.testing.assert_close(output.cpu(), torch.zeros_like(output.cpu()))
+diff --git a/tests/ut/lora/test_grouped_lora_metadata.py b/tests/ut/lora/test_grouped_lora_metadata.py
+new file mode 100644
+index 00000000..434a063b
+--- /dev/null
++++ b/tests/ut/lora/test_grouped_lora_metadata.py
+@@ -0,0 +1,153 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import pytest
++import torch
++
++from vllm_ascend.lora.grouped_lora import (
++    GroupedLoRAMetadata,
++    build_grouped_metadata,
++    lora_ids_to_slots,
++)
++from vllm_ascend.lora.grouped_lora_dispatch import (
++    make_dispatch_key,
++    make_fused_dispatch_key,
++    use_fused_kernel,
++    use_grouped_kernel,
++)
++
++
++def test_lora_ids_to_slots_handles_base_and_noncontiguous_ids():
++    assert lora_ids_to_slots(
++        [0, 41, 99, -1, 17, 41], [41, None, 17, None]
++    ) == [-1, 0, -1, -1, 2, 0]
++
++
++@pytest.mark.parametrize(
++    ("slot_ids", "max_loras", "expected"),
++    [
++        ([-1, -1, -1], 2, ([0, 1, 2], [0, 0], [0, 0, 0], [-1, -1], [False] * 3)),
++        ([0, 0, 0], 1, ([0, 1, 2], [3], [0, 3], [0], [True] * 3)),
++        (
++            [-1, 3, 0, 3, 0, -1],
++            5,
++            (
++                [2, 4, 1, 3, 0, 5],
++                [2, 0, 0, 2, 0],
++                [0, 2, 2, 2, 4, 4],
++                [0, 3, -1, -1, -1],
++                [True, True, True, True, False, False],
++            ),
++        ),
++    ],
++)
++def test_build_grouped_metadata(slot_ids, max_loras, expected):
++    assert build_grouped_metadata(slot_ids, max_loras) == expected
++
++
++def test_metadata_reuses_fixed_capacity_buffers():
++    metadata = GroupedLoRAMetadata.make(16, 5, "cpu")
++    pointers = tuple(
++        tensor.data_ptr()
++        for tensor in (
++            metadata.token_indices_sorted_by_lora_ids,
++            metadata.num_tokens_per_lora,
++            metadata.lora_token_start_loc,
++            metadata.active_lora_ids,
++            metadata.sorted_active_mask,
++        )
++    )
++
++    metadata.prepare([-1, 4, 1, 4, -1])
++    assert metadata.num_lora_tokens == 3
++    assert metadata.max_tokens_per_lora == 2
++    assert not metadata.no_lora
++    metadata.prepare([-1] * 8)
++    assert metadata.num_lora_tokens == 0
++    assert metadata.max_tokens_per_lora == 0
++    assert metadata.no_lora
++    assert pointers == tuple(
++        tensor.data_ptr()
++        for tensor in (
++            metadata.token_indices_sorted_by_lora_ids,
++            metadata.num_tokens_per_lora,
++            metadata.lora_token_start_loc,
++            metadata.active_lora_ids,
++            metadata.sorted_active_mask,
++        )
++    )
++    torch.testing.assert_close(
++        metadata.lora_token_start_loc, torch.zeros(6, dtype=torch.long)
++    )
++
++
++def test_invalid_slot_and_capacity_are_rejected():
++    with pytest.raises(ValueError, match="outside"):
++        build_grouped_metadata([0, 2], 2)
++
++    metadata = GroupedLoRAMetadata.make(2, 1, "cpu")
++    with pytest.raises(ValueError, match="capacity"):
++        metadata.prepare([0, 0, 0])
++
++
++def test_auto_dispatch_is_limited_to_benchmarked_fused_shapes():
++    fused_bf16_qkv = make_fused_dispatch_key(
++        op="fused_shrink",
++        dtype=torch.bfloat16,
++        rank=32,
++        k=2048,
++        n=32,
++        num_slices=3,
++    )
++    fused_other_k = make_fused_dispatch_key(
++        op="fused_shrink",
++        dtype=torch.bfloat16,
++        rank=32,
++        k=4096,
++        n=32,
++        num_slices=3,
++    )
++    fused_fp16_qkv = make_fused_dispatch_key(
++        op="fused_shrink",
++        dtype=torch.float16,
++        rank=32,
++        k=2048,
++        n=32,
++        num_slices=3,
++    )
++    assert use_fused_kernel("auto", fused_bf16_qkv)
++    assert not use_fused_kernel("auto", fused_other_k)
++    assert use_fused_kernel("auto", fused_fp16_qkv)
++    assert use_fused_kernel("grouped", fused_other_k)
++    assert not use_fused_kernel("legacy", fused_bf16_qkv)
++
++
++def test_fused_auto_dispatch_key_is_capture_stable():
++    key = make_fused_dispatch_key(
++        op="fused_expand",
++        dtype=torch.bfloat16,
++        rank=32,
++        k=32,
++        n=5120,
++        num_slices=3,
++    )
++    assert not hasattr(key, "token_bucket")
++    assert not hasattr(key, "tokens_per_lora_bucket")
++    assert use_fused_kernel("auto", key)
++
++
++def test_generic_grouped_dispatch_remains_distribution_sensitive():
++    keys = {
++        make_dispatch_key(
++            op="shrink",
++            dtype=torch.bfloat16,
++            rank=32,
++            num_tokens=16,
++            max_tokens_per_lora=max_tokens_per_lora,
++            k=2048,
++            n=32,
++            num_slices=3,
++        )
++        for max_tokens_per_lora in (1, 4, 16)
++    }
++    assert len(keys) == 3
++    assert all(not use_grouped_kernel("auto", key) for key in keys)
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+index 7d31c071..052dee73 100644
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -32,6 +32,14 @@ def _parse_boolean_flag(name: str, default: str) -> bool:
+         raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+     return value == "1"
+ 
++
++def _parse_choice_flag(name: str, default: str, choices: tuple[str, ...]) -> str:
++    value = os.getenv(name, default).lower()
++    if value not in choices:
++        choices_text = ", ".join(choices)
++        raise ValueError(f"{name} must be one of {choices_text}, got {value!r}")
++    return value
++
+ # begin-env-vars-definition
+ 
+ env_variables: dict[str, Callable[[], Any]] = {
+@@ -97,6 +105,14 @@ env_variables: dict[str, Callable[[], Any]] = {
+     # 1: only quant case enable nz;
+     # 2: enable nz as long as possible.
+     "VLLM_ASCEND_ENABLE_NZ": lambda: int(os.getenv("VLLM_ASCEND_ENABLE_NZ", 1)),
++    # Dense Multi-LoRA compute backend. Valid values are auto, grouped, and
++    # legacy. "auto" enables only shapes in the offline benchmark dispatch
++    # table, "grouped" forces Ascend grouped matmul for supported shapes, and
++    # "legacy" retains BGMV/SGMV. Default: auto. Non-sensitive and read once
++    # when the Punica wrapper is constructed.
++    "VLLM_ASCEND_LORA_KERNEL": lambda: _parse_choice_flag(
++        "VLLM_ASCEND_LORA_KERNEL", "auto", ("auto", "grouped", "legacy")
++    ),
+     # Whether to anbale dynamic EPLB
+     "DYNAMIC_EPLB": lambda: os.getenv("DYNAMIC_EPLB", "false").lower(),
+     # Whether to enable fused MC2 (`dispatch_gmm_combine_decode` / `dispatch_ffn_combine`).
+diff --git a/vllm_ascend/lora/grouped_lora.py b/vllm_ascend/lora/grouped_lora.py
+new file mode 100644
+index 00000000..f1acc68c
+--- /dev/null
++++ b/vllm_ascend/lora/grouped_lora.py
+@@ -0,0 +1,314 @@
++# SPDX-License-Identifier: Apache-2.0
++
++"""Grouped dense Multi-LoRA primitives for Ascend.
++
++The public wrapper keeps all mapping tensors at fixed capacity so the same
++buffers can be reused by every LoRA-enabled layer and by ACL Graph replay.
++The compute path sorts activations, never weights: the leading dimension of a
++stacked LoRA weight already is the vLLM LoRA slot and maps directly to the
++Ascend grouped-matmul group dimension.
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import TYPE_CHECKING
++
++import torch
++
++if TYPE_CHECKING:
++    from collections.abc import Sequence
++
++
++SUPPORTED_LORA_DTYPES = (torch.float16, torch.bfloat16)
++
++
++def lora_ids_to_slots(
++    lora_ids: Sequence[int], lora_index_to_id: Sequence[int | None]
++) -> list[int]:
++    """Translate request LoRA ids to weight slots, preserving Base as -1."""
++
++    id_to_slot = {
++        lora_id: slot
++        for slot, lora_id in enumerate(lora_index_to_id)
++        if lora_id is not None and lora_id > 0
++    }
++    return [id_to_slot.get(lora_id, -1) if lora_id > 0 else -1 for lora_id in lora_ids]
++
++
++def build_grouped_metadata(
++    slot_ids: Sequence[int], max_loras: int
++) -> tuple[list[int], list[int], list[int], list[int], list[bool]]:
++    """Build stable, slot-ordered metadata without a device-side sort.
++
++    Base rows are appended after all active LoRA rows. Ascend GMM accepts a
++    group list whose final value is smaller than the static input row count;
++    consequently those trailing Base rows do not access a weight or execute a
++    matrix multiplication.
++    """
++
++    if max_loras <= 0:
++        raise ValueError(f"max_loras must be positive, got {max_loras}")
++
++    grouped_rows: list[list[int]] = [[] for _ in range(max_loras)]
++    base_rows: list[int] = []
++    for row, slot in enumerate(slot_ids):
++        if slot == -1:
++            base_rows.append(row)
++        elif 0 <= slot < max_loras:
++            grouped_rows[slot].append(row)
++        else:
++            raise ValueError(f"LoRA slot {slot} is outside [0, {max_loras})")
++
++    counts = [len(rows) for rows in grouped_rows]
++    starts = [0]
++    for count in counts:
++        starts.append(starts[-1] + count)
++    active_lora_ids = [slot for slot, count in enumerate(counts) if count]
++    active_lora_ids.extend([-1] * (max_loras - len(active_lora_ids)))
++
++    sorted_rows = [row for rows in grouped_rows for row in rows]
++    num_lora_tokens = len(sorted_rows)
++    sorted_rows.extend(base_rows)
++    active_mask = [True] * num_lora_tokens + [False] * len(base_rows)
++    return sorted_rows, counts, starts, active_lora_ids, active_mask
++
++
++@dataclass
++class GroupedLoRAMetadata:
++    """Fixed-capacity metadata shared by all grouped LoRA operator calls."""
++
++    token_indices_sorted_by_lora_ids: torch.Tensor
++    num_tokens_per_lora: torch.Tensor
++    lora_token_start_loc: torch.Tensor
++    active_lora_ids: torch.Tensor
++    sorted_active_mask: torch.Tensor
++    max_num_tokens: int
++    max_loras: int
++    num_tokens: int = 0
++    num_lora_tokens: int = 0
++    max_tokens_per_lora: int = 0
++    no_lora: bool = True
++
++    @classmethod
++    def make(
++        cls, max_num_tokens: int, max_loras: int, device: torch.device | str
++    ) -> "GroupedLoRAMetadata":
++        if max_num_tokens <= 0:
++            raise ValueError(
++                f"max_num_tokens must be positive, got {max_num_tokens}"
++            )
++        return cls(
++            token_indices_sorted_by_lora_ids=torch.empty(
++                max_num_tokens, dtype=torch.long, device=device
++            ),
++            num_tokens_per_lora=torch.zeros(
++                max_loras, dtype=torch.long, device=device
++            ),
++            lora_token_start_loc=torch.zeros(
++                max_loras + 1, dtype=torch.long, device=device
++            ),
++            active_lora_ids=torch.full(
++                (max_loras,), -1, dtype=torch.long, device=device
++            ),
++            sorted_active_mask=torch.zeros(
++                max_num_tokens, dtype=torch.bool, device=device
++            ),
++            max_num_tokens=max_num_tokens,
++            max_loras=max_loras,
++        )
++
++    def prepare(self, slot_ids: Sequence[int]) -> None:
++        num_tokens = len(slot_ids)
++        if num_tokens > self.max_num_tokens:
++            raise ValueError(
++                f"mapping has {num_tokens} tokens, capacity is {self.max_num_tokens}"
++            )
++        (
++            sorted_rows,
++            counts,
++            starts,
++            active_lora_ids,
++            active_mask,
++        ) = build_grouped_metadata(slot_ids, self.max_loras)
++
++        # These are small CPU tensors copied into persistent device buffers.
++        # No token-by-weight tensor and no per-layer metadata is materialized.
++        self.token_indices_sorted_by_lora_ids[:num_tokens].copy_(
++            torch.tensor(sorted_rows, dtype=torch.long), non_blocking=True
++        )
++        self.num_tokens_per_lora.copy_(
++            torch.tensor(counts, dtype=torch.long), non_blocking=True
++        )
++        self.lora_token_start_loc.copy_(
++            torch.tensor(starts, dtype=torch.long), non_blocking=True
++        )
++        self.active_lora_ids.copy_(
++            torch.tensor(active_lora_ids, dtype=torch.long), non_blocking=True
++        )
++        self.sorted_active_mask[:num_tokens].copy_(
++            torch.tensor(active_mask, dtype=torch.bool), non_blocking=True
++        )
++        self.num_tokens = num_tokens
++        self.num_lora_tokens = starts[-1]
++        self.max_tokens_per_lora = max(counts, default=0)
++        self.no_lora = self.num_lora_tokens == 0
++
++    def op_args(self, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++        if num_tokens > self.num_tokens:
++            raise ValueError(
++                f"operator requested {num_tokens} rows but mapping has {self.num_tokens}"
++            )
++        return (
++            self.token_indices_sorted_by_lora_ids[:num_tokens],
++            self.lora_token_start_loc[1:],
++            self.sorted_active_mask[:num_tokens],
++        )
++
++
++def _weight_3d(weight: torch.Tensor) -> torch.Tensor:
++    if weight.ndim == 4:
++        if weight.size(1) != 1:
++            raise ValueError(
++                "4-D LoRA weights must have shape [max_loras, 1, N, K]"
++            )
++        return weight.squeeze(1)
++    if weight.ndim != 3:
++        raise ValueError("LoRA weights must be 3-D or 4-D")
++    return weight
++
++
++def grouped_lora_supported(
++    inputs: torch.Tensor, weights: Sequence[torch.Tensor], max_loras: int
++) -> bool:
++    if inputs.ndim not in (2, 3) or not weights:
++        return False
++    if inputs.dtype not in (torch.float16, torch.bfloat16, torch.float32):
++        return False
++    for weight in weights:
++        try:
++            weight_3d = _weight_3d(weight)
++        except ValueError:
++            return False
++        if weight.dtype not in SUPPORTED_LORA_DTYPES:
++            return False
++        if weight_3d.size(0) != max_loras:
++            return False
++    return True
++
++
++def _grouped_matmul(
++    inputs: torch.Tensor, weight: torch.Tensor, group_list: torch.Tensor
++) -> torch.Tensor:
++    import torch_npu
++
++    return torch_npu.npu_grouped_matmul(
++        x=[inputs],
++        weight=[weight],
++        group_list=group_list,
++        split_item=3,
++        group_type=0,
++        group_list_type=0,
++    )[0]
++
++
++@torch.library.custom_op(
++    "vllm_ascend::lora_shrink", mutates_args=("output",)
++)
++def lora_shrink(
++    inputs: torch.Tensor,
++    weights: list[torch.Tensor],
++    sorted_token_indices: torch.Tensor,
++    group_list: torch.Tensor,
++    sorted_active_mask: torch.Tensor,
++    output: torch.Tensor,
++    scale: float,
++) -> None:
++    """Compute packed LoRA A projections with slot-grouped Cube matmuls."""
++
++    if output.ndim != 3 or output.size(0) != len(weights):
++        raise ValueError("shrink output must have shape [num_slices, M, rank]")
++    sorted_inputs = torch.index_select(inputs, 0, sorted_token_indices)
++    inactive_rows = torch.logical_not(sorted_active_mask).unsqueeze(1)
++
++    for slice_idx, weight in enumerate(weights):
++        weight_3d = _weight_3d(weight)
++        grouped_output = _grouped_matmul(
++            sorted_inputs, weight_3d.transpose(1, 2), group_list
++        )
++        grouped_output.masked_fill_(inactive_rows, 0)
++        if scale != 1.0:
++            grouped_output.mul_(scale)
++        output[slice_idx].index_copy_(
++            0, sorted_token_indices, grouped_output.to(output.dtype)
++        )
++
++
++@lora_shrink.register_fake
++def _lora_shrink_fake(
++    inputs: torch.Tensor,
++    weights: list[torch.Tensor],
++    sorted_token_indices: torch.Tensor,
++    group_list: torch.Tensor,
++    sorted_active_mask: torch.Tensor,
++    output: torch.Tensor,
++    scale: float,
++) -> None:
++    return None
++
++
++@torch.library.custom_op(
++    "vllm_ascend::lora_expand", mutates_args=("output",)
++)
++def lora_expand(
++    inputs: torch.Tensor,
++    weights: list[torch.Tensor],
++    sorted_token_indices: torch.Tensor,
++    group_list: torch.Tensor,
++    sorted_active_mask: torch.Tensor,
++    output: torch.Tensor,
++    output_slices: list[int],
++    offset_start: int,
++    add_inputs: bool,
++) -> None:
++    """Compute packed LoRA B projections and scatter to original token rows."""
++
++    if inputs.ndim != 3 or inputs.size(0) != len(weights):
++        raise ValueError("expand input must have shape [num_slices, M, rank]")
++    if len(weights) != len(output_slices):
++        raise ValueError("weights and output_slices must have equal length")
++
++    inactive_rows = torch.logical_not(sorted_active_mask).unsqueeze(1)
++    output_offset = offset_start
++    for slice_idx, (weight, output_size) in enumerate(
++        zip(weights, output_slices, strict=True)
++    ):
++        weight_3d = _weight_3d(weight)
++        sorted_inputs = torch.index_select(
++            inputs[slice_idx], 0, sorted_token_indices
++        ).to(weight.dtype)
++        grouped_output = _grouped_matmul(
++            sorted_inputs, weight_3d.transpose(1, 2), group_list
++        )
++        grouped_output.masked_fill_(inactive_rows, 0)
++        output_slice = output[:, output_offset : output_offset + output_size]
++        if add_inputs:
++            output_slice.index_add_(0, sorted_token_indices, grouped_output)
++        else:
++            output_slice.index_copy_(0, sorted_token_indices, grouped_output)
++        output_offset += output_size
++
++
++@lora_expand.register_fake
++def _lora_expand_fake(
++    inputs: torch.Tensor,
++    weights: list[torch.Tensor],
++    sorted_token_indices: torch.Tensor,
++    group_list: torch.Tensor,
++    sorted_active_mask: torch.Tensor,
++    output: torch.Tensor,
++    output_slices: list[int],
++    offset_start: int,
++    add_inputs: bool,
++) -> None:
++    return None
+diff --git a/vllm_ascend/lora/grouped_lora_dispatch.py b/vllm_ascend/lora/grouped_lora_dispatch.py
+new file mode 100644
+index 00000000..528afb12
+--- /dev/null
++++ b/vllm_ascend/lora/grouped_lora_dispatch.py
+@@ -0,0 +1,155 @@
++# SPDX-License-Identifier: Apache-2.0
++
++"""Offline-generated dispatch policy for Ascend grouped dense LoRA."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++import torch
++
++
++TOKEN_BUCKETS = (1, 4, 8, 16, 32, 64, 256, 2048)
++DIMENSION_BUCKETS = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384)
++
++
++def _bucket(value: int, buckets: tuple[int, ...]) -> int:
++    for bucket in buckets:
++        if value <= bucket:
++            return bucket
++    return buckets[-1] + 1
++
++
++@dataclass(frozen=True)
++class DispatchKey:
++    op: str
++    dtype: str
++    rank: int
++    token_bucket: int
++    tokens_per_lora_bucket: int
++    k_bucket: int
++    n_bucket: int
++    num_slices: int
++
++
++@dataclass(frozen=True)
++class FusedDispatchKey:
++    """Capture-stable key for the per-token fused Vector Core kernels.
++
++    Unlike grouped GMM, these kernels select the resident LoRA independently
++    for every token. Their performance does not depend on how tokens are split
++    between adapters, so request-time group counts must not affect ACL Graph
++    capture.
++    """
++
++    op: str
++    dtype: str
++    rank: int
++    k_bucket: int
++    n_bucket: int
++    num_slices: int
++
++
++def make_dispatch_key(
++    *,
++    op: str,
++    dtype: torch.dtype,
++    rank: int,
++    num_tokens: int,
++    max_tokens_per_lora: int,
++    k: int,
++    n: int,
++    num_slices: int,
++) -> DispatchKey:
++    return DispatchKey(
++        op=op,
++        dtype=str(dtype).removeprefix("torch."),
++        rank=rank,
++        token_bucket=_bucket(num_tokens, TOKEN_BUCKETS),
++        tokens_per_lora_bucket=_bucket(max_tokens_per_lora, TOKEN_BUCKETS),
++        k_bucket=_bucket(k, DIMENSION_BUCKETS),
++        n_bucket=_bucket(n, DIMENSION_BUCKETS),
++        num_slices=num_slices,
++    )
++
++
++def make_fused_dispatch_key(
++    *,
++    op: str,
++    dtype: torch.dtype,
++    rank: int,
++    k: int,
++    n: int,
++    num_slices: int,
++) -> FusedDispatchKey:
++    return FusedDispatchKey(
++        op=op,
++        dtype=str(dtype).removeprefix("torch."),
++        rank=rank,
++        k_bucket=_bucket(k, DIMENSION_BUCKETS),
++        n_bucket=_bucket(n, DIMENSION_BUCKETS),
++        num_slices=num_slices,
++    )
++
++
++# Entries are generated by benchmarks/lora/benchmark_grouped_lora.py. A shape
++# is added only when both shrink and expand are at least 5% faster than legacy.
++# Keeping this explicit makes "auto" deterministic and prevents request-time
++# autotuning. The initial table comes from the 2026-08-19 Ascend 910B2 QKV
++# runs recorded in results/multilo/grouped_lora_microbench*_20260819.json.
++_FUSED_QKV_TOKEN_BUCKETS = {
++    "bfloat16": (
++        (1, 1),
++        (4, 1),
++        (8, 4),
++        (16, 4),
++        (32, 8),
++        (64, 16),
++    ),
++    "float16": (
++        (1, 1),
++        (4, 1),
++        (8, 4),
++        (16, 4),
++        (32, 8),
++        (64, 16),
++        (256, 64),
++    ),
++}
++
++AUTO_FUSED_DISPATCH_TABLE: frozenset[FusedDispatchKey] = frozenset(
++    FusedDispatchKey(
++        op=op,
++        dtype=dtype,
++        rank=32,
++        k_bucket=2048 if op == "fused_shrink" else 32,
++        n_bucket=32 if op == "fused_shrink" else 8192,
++        num_slices=3,
++    )
++    for dtype in _FUSED_QKV_TOKEN_BUCKETS
++    for op in ("fused_shrink", "fused_expand")
++)
++
++# Generic grouped GMM entries remain distribution-sensitive. No generic shape
++# has met the auto threshold yet, so auto currently falls back to legacy.
++AUTO_DISPATCH_TABLE: frozenset[DispatchKey] = frozenset()
++
++
++def use_grouped_kernel(mode: str, key: DispatchKey) -> bool:
++    if mode == "legacy":
++        return False
++    if mode == "grouped":
++        return True
++    if mode != "auto":
++        raise ValueError(f"unknown Ascend LoRA kernel mode: {mode!r}")
++    return key in AUTO_DISPATCH_TABLE
++
++
++def use_fused_kernel(mode: str, key: FusedDispatchKey) -> bool:
++    if mode == "legacy":
++        return False
++    if mode == "grouped":
++        return True
++    if mode != "auto":
++        raise ValueError(f"unknown Ascend LoRA kernel mode: {mode!r}")
++    return key in AUTO_FUSED_DISPATCH_TABLE
+diff --git a/vllm_ascend/lora/lora_ops.py b/vllm_ascend/lora/lora_ops.py
+index e63e6783..d8aa6722 100644
+--- a/vllm_ascend/lora/lora_ops.py
++++ b/vllm_ascend/lora/lora_ops.py
+@@ -15,6 +15,72 @@
+ 
+ import torch
+ 
++from vllm_ascend.lora.grouped_lora import lora_expand, lora_shrink
++
++__all__ = [
++    "bgmv_expand",
++    "bgmv_expand_slice",
++    "bgmv_shrink",
++    "fused_bgmv_expand3",
++    "fused_bgmv_shrink3",
++    "lora_expand",
++    "lora_shrink",
++    "sgmv_expand",
++    "sgmv_expand_slice",
++    "sgmv_shrink",
++]
++
++
++def _pad_three(weights: list[torch.Tensor] | tuple[torch.Tensor, ...]):
++    if not 1 <= len(weights) <= 3:
++        raise ValueError("fused BGMV supports one to three slices")
++    padded = list(weights)
++    padded.extend([padded[0]] * (3 - len(padded)))
++    return padded
++
++
++def fused_bgmv_shrink3(
++    inputs: torch.Tensor,
++    weights: list[torch.Tensor] | tuple[torch.Tensor, ...],
++    output_tensor: torch.Tensor,
++    lora_indices_tensor: torch.Tensor,
++    scaling: float = 1.0,
++):
++    weight0, weight1, weight2 = _pad_three(weights)
++    return torch.ops._C_ascend.fused_bgmv_shrink3(
++        inputs,
++        weight0,
++        weight1,
++        weight2,
++        lora_indices_tensor,
++        output_tensor,
++        len(weights),
++        scaling,
++    )
++
++
++def fused_bgmv_expand3(
++    inputs: torch.Tensor,
++    weights: list[torch.Tensor] | tuple[torch.Tensor, ...],
++    output_tensor: torch.Tensor,
++    lora_indices_tensor: torch.Tensor,
++    output_slices: list[int] | tuple[int, ...],
++    offset_start: int = 0,
++    add_inputs: bool = True,
++):
++    weight0, weight1, weight2 = _pad_three(weights)
++    return torch.ops._C_ascend.fused_bgmv_expand3(
++        inputs,
++        weight0,
++        weight1,
++        weight2,
++        lora_indices_tensor,
++        output_tensor,
++        list(output_slices),
++        offset_start,
++        add_inputs,
++    )
++
+ 
+ def bgmv_shrink(
+     inputs: torch.Tensor,
+diff --git a/vllm_ascend/lora/punica_npu.py b/vllm_ascend/lora/punica_npu.py
+index 1cf8f8af..3c78a7ea 100755
+--- a/vllm_ascend/lora/punica_npu.py
++++ b/vllm_ascend/lora/punica_npu.py
+@@ -3,8 +3,23 @@
+ from collections.abc import Callable
+ 
+ import torch
++from vllm.lora.layers import LoRAMapping
+ from vllm.lora.punica_wrapper.punica_base import PunicaWrapperBase
+ 
++from vllm_ascend import envs
++from vllm_ascend.lora.grouped_lora import (
++    GroupedLoRAMetadata,
++    grouped_lora_supported,
++    lora_expand,
++    lora_ids_to_slots,
++    lora_shrink,
++)
++from vllm_ascend.lora.grouped_lora_dispatch import (
++    make_dispatch_key,
++    make_fused_dispatch_key,
++    use_fused_kernel,
++    use_grouped_kernel,
++)
+ from vllm_ascend.lora.utils import refresh_all_lora_classes
+ from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+ 
+@@ -22,6 +37,23 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+         PunicaWrapperBase.__init__(self, max_num_batched_tokens, max_batches, device)
+         refresh_all_lora_classes()
+         self.lora_config = kwargs.get("lora_config")
++        self.max_loras = (
++            self.lora_config.max_loras
++            if self.lora_config is not None
++            else max_batches
++        )
++        self.lora_kernel_mode = envs.VLLM_ASCEND_LORA_KERNEL
++        self.grouped_token_metadata = GroupedLoRAMetadata.make(
++            max_num_batched_tokens, self.max_loras, device
++        )
++        self.grouped_sampler_metadata = GroupedLoRAMetadata.make(
++            max_num_batched_tokens, self.max_loras, device
++        )
++        self._grouped_device_supported = (
++            get_ascend_device_type() != AscendDeviceType._310P
++        )
++        self.fused_bgmv_shrink3 = None
++        self.fused_bgmv_expand3 = None
+         if get_ascend_device_type() == AscendDeviceType._310P or (
+             self.lora_config is not None and self.lora_config.max_lora_rank >= 128
+         ):
+@@ -38,10 +70,14 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+                 bgmv_expand,
+                 bgmv_expand_slice,
+                 bgmv_shrink,
++                fused_bgmv_expand3,
++                fused_bgmv_shrink3,
+                 sgmv_expand,
+                 sgmv_expand_slice,
+                 sgmv_shrink,
+             )
++            self.fused_bgmv_shrink3 = fused_bgmv_shrink3
++            self.fused_bgmv_expand3 = fused_bgmv_expand3
+         self.bgmv_expand = bgmv_expand
+         self.bgmv_expand_slice = bgmv_expand_slice
+         self.bgmv_shrink = bgmv_shrink
+@@ -49,6 +85,113 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+         self.sgmv_expand_slice = sgmv_expand_slice
+         self.sgmv_shrink = sgmv_shrink
+ 
++    def update_metadata(
++        self,
++        mapping: LoRAMapping,
++        lora_index_to_id: list[int | None],
++        max_loras: int,
++        vocab_size: int,
++        **kwargs,
++    ) -> None:
++        """Update legacy and grouped metadata once for the complete batch."""
++
++        super().update_metadata(
++            mapping, lora_index_to_id, max_loras, vocab_size, **kwargs
++        )
++        token_slots = lora_ids_to_slots(mapping.index_mapping, lora_index_to_id)
++        sampler_slots = lora_ids_to_slots(
++            mapping.prompt_mapping, lora_index_to_id
++        )
++        self.grouped_token_metadata.prepare(token_slots)
++        self.grouped_sampler_metadata.prepare(sampler_slots)
++        # Decode did not update this flag in PunicaWrapperBase. Keep it valid
++        # for both phases so Base-only observability and tests are consistent.
++        self.no_lora = self.grouped_token_metadata.no_lora
++
++    def _use_grouped(
++        self,
++        *,
++        op: str,
++        inputs: torch.Tensor,
++        weights: tuple[torch.Tensor, ...],
++        metadata: GroupedLoRAMetadata,
++        n: int,
++    ) -> bool:
++        supported = self._grouped_device_supported and grouped_lora_supported(
++            inputs, weights, self.max_loras
++        )
++        if not supported:
++            if self.lora_kernel_mode == "grouped":
++                raise ValueError(
++                    "VLLM_ASCEND_LORA_KERNEL=grouped was requested for an "
++                    "unsupported dtype, device, layout, or LoRA count"
++                )
++            return False
++
++        rank = weights[0].shape[-2] if op == "shrink" else inputs.shape[-1]
++        key = make_dispatch_key(
++            op=op,
++            dtype=weights[0].dtype,
++            rank=rank,
++            num_tokens=inputs.shape[-2],
++            max_tokens_per_lora=metadata.max_tokens_per_lora,
++            k=inputs.shape[-1],
++            n=n,
++            num_slices=len(weights),
++        )
++        return use_grouped_kernel(self.lora_kernel_mode, key)
++
++    def _use_fused_vector(
++        self,
++        *,
++        op: str,
++        inputs: torch.Tensor,
++        weights: tuple[torch.Tensor, ...],
++        n: int,
++    ) -> bool:
++        rank = weights[0].shape[-2] if op == "shrink" else inputs.shape[-1]
++        supported = (
++            self._grouped_device_supported
++            and self.fused_bgmv_shrink3 is not None
++            and self.fused_bgmv_expand3 is not None
++            and 1 <= len(weights) <= 3
++            and rank == 32
++            and all(
++                weight.dtype in (torch.float16, torch.bfloat16)
++                and weight.is_contiguous()
++                for weight in weights
++            )
++            and inputs.is_contiguous()
++            and (
++                (
++                    op == "expand"
++                    and inputs.dtype == torch.float32
++                    and all(weight.shape[-2] % 2 == 0 for weight in weights)
++                )
++                or (
++                    op == "shrink"
++                    and inputs.dtype == weights[0].dtype
++                    and inputs.shape[-1] <= 11776
++                    and inputs.shape[-1] % 16 == 0
++                )
++            )
++        )
++        if not supported:
++            return False
++        # This decision becomes part of one dynamically compiled backbone and
++        # every FULL ACL Graph derived from it. Keep it independent of token
++        # count and request-time LoRA distribution: fused BGMV indexes the
++        # adapter per token and safely skips Base (-1) rows in the kernel.
++        key = make_fused_dispatch_key(
++            op=f"fused_{op}",
++            dtype=weights[0].dtype,
++            rank=rank,
++            k=inputs.shape[-1],
++            n=n,
++            num_slices=len(weights),
++        )
++        return use_fused_kernel(self.lora_kernel_mode, key)
++
+     def _shrink_prefill(
+         self,
+         y: torch.Tensor,
+@@ -207,7 +350,36 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+         """
+ 
+         x = x.view(-1, x.shape[-1])
+-        # TODO fuse these kernels
++        if isinstance(y, torch.Tensor) and self._use_fused_vector(
++            op="shrink",
++            inputs=x,
++            weights=lora_a_stacked,
++            n=lora_a_stacked[0].shape[-2],
++        ):
++            self.fused_bgmv_shrink3(
++                x,
++                lora_a_stacked,
++                y,
++                self._get_token_lora_indices(x),
++                scale,
++            )
++            return
++        if isinstance(y, torch.Tensor) and self._use_grouped(
++            op="shrink",
++            inputs=x,
++            weights=lora_a_stacked,
++            metadata=self.grouped_token_metadata,
++            n=lora_a_stacked[0].shape[-2],
++        ):
++            lora_shrink(
++                x,
++                list(lora_a_stacked),
++                *self.grouped_token_metadata.op_args(x.size(0)),
++                y,
++                scale,
++            )
++            return
++
+         for slice_idx in range(len(lora_a_stacked)):
+             self._apply_shrink(y[slice_idx], x, lora_a_stacked[slice_idx], scale)
+ 
+@@ -240,6 +412,40 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+         """
+         y_org = y
+         y = y.view(-1, y.shape[-1])
++        if isinstance(x, torch.Tensor) and self._use_fused_vector(
++            op="expand",
++            inputs=x,
++            weights=lora_b_stacked,
++            n=sum(output_slices),
++        ):
++            self.fused_bgmv_expand3(
++                x,
++                lora_b_stacked,
++                y,
++                self._get_token_lora_indices(y),
++                output_slices,
++                offset_start,
++                add_inputs,
++            )
++            return
++        if isinstance(x, torch.Tensor) and self._use_grouped(
++            op="expand",
++            inputs=x,
++            weights=lora_b_stacked,
++            metadata=self.grouped_token_metadata,
++            n=sum(output_slices),
++        ):
++            lora_expand(
++                x,
++                list(lora_b_stacked),
++                *self.grouped_token_metadata.op_args(x.size(1)),
++                y,
++                list(output_slices),
++                offset_start,
++                add_inputs,
++            )
++            return
++
+         offset_left = offset_start
+         for slice_idx in range(len(lora_b_stacked)):
+             self._apply_expand(
+@@ -270,8 +476,29 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+         """
+ 
+         # Embedding layer only need expand op
+-        expand_fun: Callable = self._expand_prefill if self.is_prefill else self._expand_decode
+         x = x.to(torch.float32)
++        packed_x = x.unsqueeze(0)
++        weights = (lora_b_stacked,)
++        if self._use_grouped(
++            op="expand",
++            inputs=packed_x,
++            weights=weights,
++            metadata=self.grouped_token_metadata,
++            n=lora_b_stacked.shape[-2],
++        ):
++            y_flat = y.view(-1, y.shape[-1])
++            lora_expand(
++                packed_x,
++                [lora_b_stacked],
++                *self.grouped_token_metadata.op_args(x.size(0)),
++                y_flat,
++                [lora_b_stacked.shape[-2]],
++                0,
++                add_inputs,
++            )
++            return
++
++        expand_fun: Callable = self._expand_prefill if self.is_prefill else self._expand_decode
+         expand_fun(y, x, lora_b_stacked, add_inputs)
+ 
+     def add_lora_linear(
+@@ -313,13 +540,24 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+ 
+         if buffer is None:
+             r = lora_b_stacked[0].size(-1)
+-            # We set the buffer to be float32 by default, consistent with the
+-            # triton op
+-            buffer = tuple(
+-                torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device) for _ in range(len(output_slices))
++            num_tokens = x.numel() // x.shape[-1]
++            # Match CUDA Punica's packed [slice, token, rank] contract. The
++            # grouped shrink overwrites every row, including Base rows with 0.
++            buffer = torch.empty(
++                (len(output_slices), num_tokens, r),
++                dtype=torch.float32,
++                device=x.device,
+             )
++        add_inputs = kwargs.pop("add_inputs", True)
+         self.add_shrink(buffer, x, lora_a_stacked, scale, **kwargs)
+-        self.add_expand(y, buffer, lora_b_stacked, output_slices, add_inputs=True, **kwargs)
++        self.add_expand(
++            y,
++            buffer,
++            lora_b_stacked,
++            output_slices,
++            add_inputs=add_inputs,
++            **kwargs,
++        )
+ 
+     def add_lora_logits(
+         self,
+@@ -353,7 +591,43 @@ class PunicaWrapperNPU(PunicaWrapperBase):
+         r = lora_b_stacked.size(-1)
+ 
+         if buffer is None:
+-            buffer = torch.zeros((x.size(0), r), dtype=torch.float32, device=x.device)
++            buffer = torch.empty((x.size(0), r), dtype=torch.float32, device=x.device)
++
++        packed_buffer = buffer.unsqueeze(0)
++        a_weights = (lora_a_stacked,)
++        b_weights = (lora_b_stacked,)
++        use_grouped_shrink = self._use_grouped(
++            op="shrink",
++            inputs=x,
++            weights=a_weights,
++            metadata=self.grouped_sampler_metadata,
++            n=r,
++        )
++        use_grouped_expand = self._use_grouped(
++            op="expand",
++            inputs=packed_buffer,
++            weights=b_weights,
++            metadata=self.grouped_sampler_metadata,
++            n=lora_b_stacked.shape[-2],
++        )
++        if use_grouped_shrink and use_grouped_expand:
++            lora_shrink(
++                x,
++                [lora_a_stacked],
++                *self.grouped_sampler_metadata.op_args(x.size(0)),
++                packed_buffer,
++                scale,
++            )
++            lora_expand(
++                packed_buffer,
++                [lora_b_stacked],
++                *self.grouped_sampler_metadata.op_args(x.size(0)),
++                y,
++                [lora_b_stacked.shape[-2]],
++                0,
++                True,
++            )
++            return
+ 
+         indices = torch.narrow(self._sampler_indices, 0, 0, x.size(0))
+ 
+-- 
+2.48.1.windows.1
+

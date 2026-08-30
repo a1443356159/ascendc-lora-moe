@@ -1,0 +1,734 @@
+From 3c035833bce6ff1c07d0c9555058ec4acd14dc3b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sun, 30 Aug 2026 07:01:25 +0000
+Subject: [PATCH 3/3] refactor(moe): organize GMM benchmark tooling
+
+Share the mixed-LoRA request workload and metric calculation between service benchmarking and profiling. Add argument and protocol validation, guarantee profiler shutdown on capture exit, and document the complete benchmark workflow.
+
+Signed-off-by: Codex <codex@openai.com>
+---
+ benchmarks/ops/benchmark_moe_gmm_service.py   |  79 +++--------
+ benchmarks/ops/moe_gmm_service_common.py      | 131 ++++++++++++++++++
+ benchmarks/ops/profile_moe_gmm_service.py     |  96 ++++++-------
+ benchmarks/ops/start_moe_gmm_multilora.sh     |  24 ++--
+ benchmarks/ops/summarize_moe_gmm_profile.py   |  16 ++-
+ benchmarks/ops/summarize_moe_gmm_service.py   |  25 +++-
+ .../user_guide/feature_guide/moe_gmm.md       |  35 +++++
+ tests/ut/ops/test_moe_gmm_dispatch.py         |   2 +-
+ tests/ut/ops/test_moe_gmm_service_common.py   |  95 +++++++++++++
+ vllm_ascend/ops/fused_moe/token_dispatcher.py |   3 +-
+ 10 files changed, 376 insertions(+), 130 deletions(-)
+ create mode 100644 benchmarks/ops/moe_gmm_service_common.py
+ create mode 100644 tests/ut/ops/test_moe_gmm_service_common.py
+
+diff --git a/benchmarks/ops/benchmark_moe_gmm_service.py b/benchmarks/ops/benchmark_moe_gmm_service.py
+index 03e4aa3c..46282f36 100755
+--- a/benchmarks/ops/benchmark_moe_gmm_service.py
++++ b/benchmarks/ops/benchmark_moe_gmm_service.py
+@@ -6,79 +6,42 @@
+ from __future__ import annotations
+ 
+ import argparse
+-import concurrent.futures
+ import json
+-import math
+ import statistics
+-import time
+ from pathlib import Path
+ 
+-import requests
+-
+-MODELS = ["lora_a", "lora_b", "lora_c", "lora_d", "lora_e"]
+-SENTENCE = (
+-    "Analyze the remote sensing scene carefully and describe spatial relationships, "
+-    "visible structures, likely land use, environmental context, and evidence supporting "
+-    "each conclusion."
++from moe_gmm_service_common import (
++    BACKENDS,
++    DEFAULT_BASE_URL,
++    MODELS,
++    PROMPT,
++    positive_int,
++    run_batch,
+ )
+-PROMPT = " ".join(((SENTENCE + " ") * 20).split()[:300])
+ 
+ 
+ def _parse_args() -> argparse.Namespace:
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("backend", choices=("legacy", "optimized", "auto"))
+-    parser.add_argument("--base-url", default="http://127.0.0.1:8012")
++    parser.add_argument("backend", choices=BACKENDS)
++    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+     parser.add_argument("--result-root", type=Path, default=Path("/workspace/yyy/results/moe_gmm_service"))
+-    parser.add_argument("--requests", type=int, default=64)
+-    parser.add_argument("--concurrency", type=int, default=16)
+-    parser.add_argument("--max-tokens", type=int, default=128)
+-    parser.add_argument("--scored-rounds", type=int, default=3)
++    parser.add_argument("--requests", type=positive_int, default=64)
++    parser.add_argument("--concurrency", type=positive_int, default=16)
++    parser.add_argument("--max-tokens", type=positive_int, default=128)
++    parser.add_argument("--scored-rounds", type=positive_int, default=3)
+     return parser.parse_args()
+ 
+ 
+-def _one_request(index: int, args: argparse.Namespace) -> dict:
+-    started = time.perf_counter()
+-    response = requests.post(
+-        f"{args.base_url}/v1/chat/completions",
+-        json={
+-            "model": MODELS[index % len(MODELS)],
+-            "messages": [{"role": "user", "content": PROMPT}],
+-            "temperature": 0,
+-            "max_tokens": args.max_tokens,
+-            "min_tokens": args.max_tokens,
+-        },
+-        timeout=300,
+-    )
+-    elapsed = time.perf_counter() - started
+-    response.raise_for_status()
+-    body = response.json()
+-    choice = body["choices"][0]
+-    return {
+-        "index": index,
+-        "model": MODELS[index % len(MODELS)],
+-        "elapsed_s": elapsed,
+-        "completion_tokens": body.get("usage", {}).get("completion_tokens", 0),
+-        "finish_reason": choice.get("finish_reason"),
+-        "content": choice["message"]["content"],
+-    }
+-
+-
+ def _round_result(round_index: int, args: argparse.Namespace) -> dict:
+-    started = time.perf_counter()
+-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+-        rows = list(executor.map(lambda index: _one_request(index, args), range(args.requests)))
+-    elapsed = time.perf_counter() - started
+-    latencies = sorted(row["elapsed_s"] for row in rows)
+-    total_tokens = sum(row["completion_tokens"] for row in rows)
+     return {
+         "round": round_index,
+-        "elapsed_s": elapsed,
+-        "total_completion_tokens": total_tokens,
+-        "throughput_tok_s": total_tokens / elapsed,
+-        "latency_p50_s": statistics.median(latencies),
+-        "latency_p95_s": latencies[math.ceil(0.95 * len(latencies)) - 1],
+-        "successes": len(rows),
+-        "rows": rows,
++        **run_batch(
++            base_url=args.base_url,
++            request_count=args.requests,
++            concurrency=args.concurrency,
++            max_tokens=args.max_tokens,
++            include_content=True,
++        ),
+     }
+ 
+ 
+@@ -103,7 +66,7 @@ def main() -> None:
+             "temperature": 0,
+             "warmup_rounds": 1,
+             "scored_rounds": args.scored_rounds,
+-            "models": MODELS,
++            "models": list(MODELS),
+         },
+         "median_throughput_tok_s": statistics.median(row["throughput_tok_s"] for row in scored),
+         "median_latency_p50_s": statistics.median(row["latency_p50_s"] for row in scored),
+diff --git a/benchmarks/ops/moe_gmm_service_common.py b/benchmarks/ops/moe_gmm_service_common.py
+new file mode 100644
+index 00000000..d0216ca2
+--- /dev/null
++++ b/benchmarks/ops/moe_gmm_service_common.py
+@@ -0,0 +1,131 @@
++# SPDX-License-Identifier: Apache-2.0
++
++"""Shared workload and metrics helpers for MoE GMM service benchmarks."""
++
++from __future__ import annotations
++
++import argparse
++import concurrent.futures
++import math
++import statistics
++import time
++from functools import partial
++
++import requests
++
++BACKENDS = ("legacy", "optimized", "auto")
++DEFAULT_BASE_URL = "http://127.0.0.1:8012"
++REQUEST_TIMEOUT_S = 300
++MODELS = ("lora_a", "lora_b", "lora_c", "lora_d", "lora_e")
++SENTENCE = (
++    "Analyze the remote sensing scene carefully and describe spatial relationships, "
++    "visible structures, likely land use, environmental context, and evidence supporting "
++    "each conclusion."
++)
++PROMPT = " ".join(((SENTENCE + " ") * 20).split()[:300])
++
++
++def positive_int(value: str) -> int:
++    """Parse a strictly positive integer for an argparse option."""
++    parsed = int(value)
++    if parsed <= 0:
++        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
++    return parsed
++
++
++def nearest_rank_percentile(samples: list[float], quantile: float) -> float:
++    """Return a nearest-rank percentile from a non-empty sample."""
++    if not samples:
++        raise ValueError("cannot calculate a percentile from an empty sample")
++    if not 0 < quantile <= 1:
++        raise ValueError(f"quantile must be in (0, 1], got {quantile}")
++    ordered = sorted(samples)
++    return ordered[math.ceil(quantile * len(ordered)) - 1]
++
++
++def request_completion(
++    index: int,
++    *,
++    base_url: str,
++    max_tokens: int,
++    include_content: bool,
++) -> dict[str, object]:
++    """Send one deterministic completion request from the mixed-LoRA workload."""
++    model = MODELS[index % len(MODELS)]
++    started = time.perf_counter()
++    response = requests.post(
++        f"{base_url.rstrip('/')}/v1/chat/completions",
++        json={
++            "model": model,
++            "messages": [{"role": "user", "content": PROMPT}],
++            "temperature": 0,
++            "max_tokens": max_tokens,
++            "min_tokens": max_tokens,
++        },
++        timeout=REQUEST_TIMEOUT_S,
++    )
++    elapsed = time.perf_counter() - started
++    response.raise_for_status()
++    body = response.json()
++    choice = body["choices"][0]
++    result: dict[str, object] = {
++        "index": index,
++        "model": model,
++        "elapsed_s": elapsed,
++        "completion_tokens": body.get("usage", {}).get("completion_tokens", 0),
++        "finish_reason": choice.get("finish_reason"),
++    }
++    if include_content:
++        result["content"] = choice["message"]["content"]
++    return result
++
++
++def run_batch(
++    *,
++    base_url: str,
++    request_count: int,
++    concurrency: int,
++    max_tokens: int,
++    include_content: bool,
++) -> dict[str, object]:
++    """Run one concurrent service batch and calculate common acceptance metrics."""
++    for name, value in (
++        ("request_count", request_count),
++        ("concurrency", concurrency),
++        ("max_tokens", max_tokens),
++    ):
++        if value <= 0:
++            raise ValueError(f"{name} must be positive, got {value}")
++    request = partial(
++        request_completion,
++        base_url=base_url,
++        max_tokens=max_tokens,
++        include_content=include_content,
++    )
++    started = time.perf_counter()
++    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as executor:
++        rows = list(executor.map(request, range(request_count)))
++    elapsed = time.perf_counter() - started
++    latencies = [float(row["elapsed_s"]) for row in rows]
++    total_tokens = sum(int(row["completion_tokens"]) for row in rows)
++    return {
++        "elapsed_s": elapsed,
++        "total_completion_tokens": total_tokens,
++        "throughput_tok_s": total_tokens / elapsed,
++        "latency_p50_s": statistics.median(latencies),
++        "latency_p95_s": nearest_rank_percentile(latencies, 0.95),
++        "successes": len(rows),
++        "rows": rows,
++    }
++
++
++__all__ = [
++    "BACKENDS",
++    "DEFAULT_BASE_URL",
++    "MODELS",
++    "PROMPT",
++    "nearest_rank_percentile",
++    "positive_int",
++    "request_completion",
++    "run_batch",
++]
+diff --git a/benchmarks/ops/profile_moe_gmm_service.py b/benchmarks/ops/profile_moe_gmm_service.py
+index 52953233..04442d20 100755
+--- a/benchmarks/ops/profile_moe_gmm_service.py
++++ b/benchmarks/ops/profile_moe_gmm_service.py
+@@ -6,81 +6,77 @@
+ from __future__ import annotations
+ 
+ import argparse
+-import concurrent.futures
+ import json
+-import statistics
+-import time
++from collections.abc import Iterator
++from contextlib import contextmanager
+ from pathlib import Path
+ 
+ import requests
+ 
+-from benchmark_moe_gmm_service import MODELS, PROMPT
++from moe_gmm_service_common import (
++    BACKENDS,
++    DEFAULT_BASE_URL,
++    positive_int,
++    run_batch,
++)
++
++PROFILE_START_TIMEOUT_S = 30
++PROFILE_STOP_TIMEOUT_S = 180
+ 
+ 
+ def _parse_args() -> argparse.Namespace:
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("backend", choices=("legacy", "optimized", "auto"))
+-    parser.add_argument("--base-url", default="http://127.0.0.1:8012")
++    parser.add_argument("backend", choices=BACKENDS)
++    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+     parser.add_argument("--result-root", type=Path, required=True)
++    parser.add_argument("--requests", type=positive_int, default=16)
++    parser.add_argument("--concurrency", type=positive_int, default=16)
++    parser.add_argument("--warmup-tokens", type=positive_int, default=32)
++    parser.add_argument("--capture-tokens", type=positive_int, default=64)
+     return parser.parse_args()
+ 
+ 
+-def _one_request(index: int, max_tokens: int, args: argparse.Namespace) -> dict:
+-    started = time.perf_counter()
+-    response = requests.post(
+-        f"{args.base_url}/v1/chat/completions",
+-        json={
+-            "model": MODELS[index % len(MODELS)],
+-            "messages": [{"role": "user", "content": PROMPT}],
+-            "temperature": 0,
+-            "max_tokens": max_tokens,
+-            "min_tokens": max_tokens,
+-        },
+-        timeout=300,
+-    )
+-    elapsed = time.perf_counter() - started
+-    response.raise_for_status()
+-    body = response.json()
+-    return {
+-        "index": index,
+-        "model": MODELS[index % len(MODELS)],
+-        "elapsed_s": elapsed,
+-        "completion_tokens": body.get("usage", {}).get("completion_tokens", 0),
+-        "finish_reason": body["choices"][0].get("finish_reason"),
+-    }
+-
+-
+ def _batch(label: str, max_tokens: int, args: argparse.Namespace) -> dict:
+-    started = time.perf_counter()
+-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+-        rows = list(executor.map(lambda index: _one_request(index, max_tokens, args), range(16)))
+-    elapsed = time.perf_counter() - started
+-    total_tokens = sum(row["completion_tokens"] for row in rows)
+     result = {
+         "label": label,
+-        "elapsed_s": elapsed,
+-        "total_completion_tokens": total_tokens,
+-        "throughput_tok_s": total_tokens / elapsed,
+-        "latency_p50_s": statistics.median(row["elapsed_s"] for row in rows),
+-        "latency_p95_s": sorted(row["elapsed_s"] for row in rows)[14],
+-        "rows": rows,
++        **run_batch(
++            base_url=args.base_url,
++            request_count=args.requests,
++            concurrency=args.concurrency,
++            max_tokens=max_tokens,
++            include_content=False,
++        ),
+     }
+     (args.result_root / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+     print(json.dumps({key: value for key, value in result.items() if key != "rows"}), flush=True)
+     return result
+ 
+ 
++@contextmanager
++def _profile_session(base_url: str) -> Iterator[None]:
++    response = requests.post(
++        f"{base_url.rstrip('/')}/start_profile",
++        timeout=PROFILE_START_TIMEOUT_S,
++    )
++    response.raise_for_status()
++    print("start_profile", response.text, flush=True)
++    try:
++        yield
++    finally:
++        response = requests.post(
++            f"{base_url.rstrip('/')}/stop_profile",
++            timeout=PROFILE_STOP_TIMEOUT_S,
++        )
++        response.raise_for_status()
++        print("stop_profile", response.text, flush=True)
++
++
+ def main() -> None:
+     args = _parse_args()
+     args.result_root.mkdir(parents=True, exist_ok=True)
+-    _batch(f"{args.backend}_warmup", 32, args)
+-    response = requests.post(f"{args.base_url}/start_profile", timeout=30)
+-    response.raise_for_status()
+-    print("start_profile", response.text, flush=True)
+-    _batch(f"{args.backend}_capture", 64, args)
+-    response = requests.post(f"{args.base_url}/stop_profile", timeout=180)
+-    response.raise_for_status()
+-    print("stop_profile", response.text, flush=True)
++    _batch(f"{args.backend}_warmup", args.warmup_tokens, args)
++    with _profile_session(args.base_url):
++        _batch(f"{args.backend}_capture", args.capture_tokens, args)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/benchmarks/ops/start_moe_gmm_multilora.sh b/benchmarks/ops/start_moe_gmm_multilora.sh
+index 6458af1c..07cf2bb6 100755
+--- a/benchmarks/ops/start_moe_gmm_multilora.sh
++++ b/benchmarks/ops/start_moe_gmm_multilora.sh
+@@ -3,12 +3,16 @@
+ 
+ set -eo pipefail
+ 
+-NPU_ID=${1:-2}
+-PORT=${2:-8012}
+-MEMORY_UTILIZATION=${3:-0.80}
+-LORA_KERNEL=${4:-auto}
+-MOE_GMM_KERNEL=${5:-legacy}
+-PROFILER_DIR=${6:-}
++# Usage: start_moe_gmm_multilora.sh [npu_id] [port] [memory_utilization]
++#        [lora_kernel] [moe_gmm_kernel] [profiler_dir]
++readonly NPU_ID=${1:-2}
++readonly PORT=${2:-8012}
++readonly MEMORY_UTILIZATION=${3:-0.80}
++readonly LORA_KERNEL=${4:-auto}
++readonly MOE_GMM_KERNEL=${5:-legacy}
++readonly PROFILER_DIR=${6:-}
++readonly REPO_ROOT=/workspace/yyy/worktrees/vllm-ascend-moe-gmm
++readonly VENV_ROOT=/workspace/yyy/envs/vllm-ascend-moe-gmm
+ 
+ case "${LORA_KERNEL}" in
+   auto|grouped|legacy) ;;
+@@ -26,10 +30,12 @@ case "${MOE_GMM_KERNEL}" in
+     ;;
+ esac
+ 
++# shellcheck disable=SC1091
+ source /usr/local/Ascend/ascend-toolkit/set_env.sh
++# shellcheck disable=SC1091
+ source /usr/local/Ascend/nnal/atb/set_env.sh
+ 
+-export PATH=/workspace/yyy/envs/vllm-ascend-moe-gmm/bin:/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin:/usr/local/Ascend/cann-9.0.0/tools/bishengir/bin:/usr/local/bin:/usr/bin:/bin
++export PATH="${VENV_ROOT}/bin:/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin:/usr/local/Ascend/cann-9.0.0/tools/bishengir/bin:/usr/local/bin:/usr/bin:/bin"
+ export TRITON_NPU_COMPILER_PATH=/usr/local/Ascend/cann-9.0.0/tools/bisheng_compiler/bin
+ export SOC_VERSION=ascend910b2
+ export TASK_QUEUE_ENABLE=1
+@@ -48,9 +54,9 @@ if [[ -n "${PROFILER_DIR}" ]]; then
+   )
+ fi
+ 
+-cd /workspace/yyy/worktrees/vllm-ascend-moe-gmm
++cd "${REPO_ROOT}"
+ 
+-exec /workspace/yyy/envs/vllm-ascend-moe-gmm/bin/vllm serve \
++exec "${VENV_ROOT}/bin/vllm" serve \
+   /workspace/yyy/models/Qwen3-VL-30B-A3B-Instruct-w8a8 \
+   --host 127.0.0.1 \
+   --port "${PORT}" \
+diff --git a/benchmarks/ops/summarize_moe_gmm_profile.py b/benchmarks/ops/summarize_moe_gmm_profile.py
+index 82e78022..56b74438 100755
+--- a/benchmarks/ops/summarize_moe_gmm_profile.py
++++ b/benchmarks/ops/summarize_moe_gmm_profile.py
+@@ -8,9 +8,17 @@ from __future__ import annotations
+ import argparse
+ import csv
+ import json
+-from collections import Counter, defaultdict
++from collections import Counter
+ from pathlib import Path
+ 
++PROFILE_CATEGORIES = (
++    "Cumsum",
++    "TensorMove",
++    "MoeInitRouting",
++    "GroupedMatmul",
++    "AI_CPU",
++)
++
+ 
+ def _duration(row: dict[str, str]) -> float:
+     value = row.get("Task Duration(us)", "0").strip()
+@@ -18,8 +26,10 @@ def _duration(row: dict[str, str]) -> float:
+ 
+ 
+ def summarize(path: Path) -> dict[str, object]:
+-    categories: dict[str, dict[str, float | int]] = defaultdict(
+-        lambda: {"count": 0, "duration_us": 0.0})
++    categories: dict[str, dict[str, float | int]] = {
++        category: {"count": 0, "duration_us": 0.0}
++        for category in PROFILE_CATEGORIES
++    }
+     cumsum_shapes: Counter[str] = Counter()
+     cumsum_samples: list[dict[str, object]] = []
+ 
+diff --git a/benchmarks/ops/summarize_moe_gmm_service.py b/benchmarks/ops/summarize_moe_gmm_service.py
+index d0edd788..6c4f6d62 100755
+--- a/benchmarks/ops/summarize_moe_gmm_service.py
++++ b/benchmarks/ops/summarize_moe_gmm_service.py
+@@ -10,6 +10,10 @@ import hashlib
+ import json
+ from pathlib import Path
+ 
++DEFAULT_REFERENCE_THROUGHPUT = 533.5093023833803
++DEFAULT_HARD_THROUGHPUT = 560.18
++DEFAULT_TARGET_THROUGHPUT = 576.19
++
+ 
+ def _parse_args() -> argparse.Namespace:
+     parser = argparse.ArgumentParser(description=__doc__)
+@@ -19,10 +23,13 @@ def _parse_args() -> argparse.Namespace:
+     parser.add_argument("--fixed-legacy", type=Path)
+     parser.add_argument("--fixed-optimized", type=Path)
+     parser.add_argument("--all-legacy", type=Path)
+-    parser.add_argument("--reference-throughput", type=float, default=533.5093023833803)
+-    parser.add_argument("--hard-throughput", type=float, default=560.18)
+-    parser.add_argument("--target-throughput", type=float, default=576.19)
+-    return parser.parse_args()
++    parser.add_argument("--reference-throughput", type=float, default=DEFAULT_REFERENCE_THROUGHPUT)
++    parser.add_argument("--hard-throughput", type=float, default=DEFAULT_HARD_THROUGHPUT)
++    parser.add_argument("--target-throughput", type=float, default=DEFAULT_TARGET_THROUGHPUT)
++    args = parser.parse_args()
++    if bool(args.fixed_legacy) != bool(args.fixed_optimized):
++        parser.error("--fixed-legacy and --fixed-optimized must be provided together")
++    return args
+ 
+ 
+ def _load(path: Path) -> dict:
+@@ -57,10 +64,16 @@ def _stable_request_count(payload: dict) -> int:
+     return sum(len(contents) == 1 for contents in outputs.values())
+ 
+ 
++def _validate_protocols(legacy: dict, optimized: dict) -> None:
++    if legacy["protocol"] != optimized["protocol"]:
++        raise ValueError("legacy and optimized results use different benchmark protocols")
++
++
+ def main() -> None:
+     args = _parse_args()
+     legacy = _load(args.legacy)
+     optimized = _load(args.optimized)
++    _validate_protocols(legacy, optimized)
+     all_legacy = _load(args.all_legacy) if args.all_legacy else None
+     legacy_throughput = legacy["median_throughput_tok_s"]
+     optimized_throughput = optimized["median_throughput_tok_s"]
+@@ -75,9 +88,7 @@ def main() -> None:
+     deterministic_match = not mismatching_keys and legacy_rows.keys() == optimized_rows.keys()
+     fixed_comparison = None
+     fixed_outputs_match = deterministic_match
+-    if args.fixed_legacy or args.fixed_optimized:
+-        if not args.fixed_legacy or not args.fixed_optimized:
+-            raise ValueError("--fixed-legacy and --fixed-optimized must be provided together")
++    if args.fixed_legacy:
+         fixed_legacy_rows = _indexed_rows(_load(args.fixed_legacy))
+         fixed_optimized_rows = _indexed_rows(_load(args.fixed_optimized))
+         fixed_matching = [
+diff --git a/docs/source/user_guide/feature_guide/moe_gmm.md b/docs/source/user_guide/feature_guide/moe_gmm.md
+index 23d01dd7..6e5904ca 100644
+--- a/docs/source/user_guide/feature_guide/moe_gmm.md
++++ b/docs/source/user_guide/feature_guide/moe_gmm.md
+@@ -40,3 +40,38 @@ Keep the LoRA backend fixed while comparing MoE modes:
+ ~~~bash
+ export VLLM_ASCEND_LORA_KERNEL=auto
+ ~~~
++
++## Benchmark and profiling tools
++
++The tools under `benchmarks/ops` share one deterministic mixed-LoRA workload,
++so service throughput and profiler captures use the same prompt, model rotation,
++request construction, and percentile calculation.
++
++| Tool | Purpose |
++| --- | --- |
++| `benchmark_moe_gmm.py` | Compare count and cumulative metadata across routed-row buckets and expert distributions. |
++| `start_moe_gmm_multilora.sh` | Start the fixed single-NPU acceptance service; the MoE mode defaults to `legacy`. |
++| `benchmark_moe_gmm_service.py` | Run one warmup and three scored c16 service rounds by default. |
++| `profile_moe_gmm_service.py` | Capture a profiler window and request profiler shutdown whenever the capture block exits. |
++| `summarize_moe_gmm_service.py` | Compare throughput, latency, and fixed-output acceptance gates. |
++| `summarize_moe_gmm_profile.py` | Aggregate routing, GMM, TensorMove, Cumsum, and AI CPU operators from `op_summary` CSV files. |
++
++Start the service on the reserved NPU and port, with LoRA held at `auto`:
++
++~~~bash
++bash benchmarks/ops/start_moe_gmm_multilora.sh 2 8012 0.80 auto legacy
++~~~
++
++Run the formal workload after the server is ready. Repeat it with a restarted
++`optimized` service to obtain the paired result:
++
++~~~bash
++python benchmarks/ops/benchmark_moe_gmm_service.py legacy \
++  --result-root /workspace/yyy/results/moe_gmm_service
++python benchmarks/ops/benchmark_moe_gmm_service.py optimized \
++  --result-root /workspace/yyy/results/moe_gmm_service
++~~~
++
++All workload sizes remain configurable from the command line. The acceptance
++defaults are 64 requests, concurrency 16, a 300-word prompt, 128 output tokens,
++one warmup round, and three scored rounds.
+diff --git a/tests/ut/ops/test_moe_gmm_dispatch.py b/tests/ut/ops/test_moe_gmm_dispatch.py
+index 5020adad..226bc8e6 100644
+--- a/tests/ut/ops/test_moe_gmm_dispatch.py
++++ b/tests/ut/ops/test_moe_gmm_dispatch.py
+@@ -23,7 +23,7 @@ def _key(**overrides) -> MoeGmmDispatchKey:
+     return MoeGmmDispatchKey(**values)
+ 
+ 
+-def test_initial_auto_table_supports_single_card_a2_w8a8():
++def test_supported_key_is_forced_only_by_optimized_mode():
+     key = _key()
+     assert supports_cumulative_group_list(key)
+     assert select_group_list_type("auto", key) == 1
+diff --git a/tests/ut/ops/test_moe_gmm_service_common.py b/tests/ut/ops/test_moe_gmm_service_common.py
+new file mode 100644
+index 00000000..bd046a26
+--- /dev/null
++++ b/tests/ut/ops/test_moe_gmm_service_common.py
+@@ -0,0 +1,95 @@
++# SPDX-License-Identifier: Apache-2.0
++
++import argparse
++import importlib.util
++from pathlib import Path
++
++import pytest
++
++COMMON_PATH = Path(__file__).parents[3] / "benchmarks" / "ops" / "moe_gmm_service_common.py"
++SPEC = importlib.util.spec_from_file_location("moe_gmm_service_common", COMMON_PATH)
++assert SPEC is not None and SPEC.loader is not None
++COMMON = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(COMMON)
++
++SUMMARY_PATH = Path(__file__).parents[3] / "benchmarks" / "ops" / "summarize_moe_gmm_service.py"
++SUMMARY_SPEC = importlib.util.spec_from_file_location("summarize_moe_gmm_service", SUMMARY_PATH)
++assert SUMMARY_SPEC is not None and SUMMARY_SPEC.loader is not None
++SUMMARY = importlib.util.module_from_spec(SUMMARY_SPEC)
++SUMMARY_SPEC.loader.exec_module(SUMMARY)
++
++
++@pytest.mark.parametrize(
++    "quantile, expected",
++    [(0.5, 8.0), (0.95, 16.0), (1.0, 16.0)],
++)
++def test_nearest_rank_percentile(quantile, expected):
++    samples = [float(value) for value in range(1, 17)]
++    assert COMMON.nearest_rank_percentile(samples, quantile) == expected
++
++
++@pytest.mark.parametrize("samples, quantile", [([], 0.5), ([1.0], 0), ([1.0], 1.1)])
++def test_nearest_rank_percentile_rejects_invalid_inputs(samples, quantile):
++    with pytest.raises(ValueError):
++        COMMON.nearest_rank_percentile(samples, quantile)
++
++
++@pytest.mark.parametrize("value", ["0", "-1"])
++def test_positive_int_rejects_non_positive_values(value):
++    with pytest.raises(argparse.ArgumentTypeError, match="positive integer"):
++        COMMON.positive_int(value)
++
++
++def test_run_batch_uses_shared_metrics(monkeypatch):
++    def fake_request(index, *, base_url, max_tokens, include_content):
++        assert base_url == "http://service"
++        assert max_tokens == 128
++        assert include_content is False
++        return {
++            "index": index,
++            "elapsed_s": float(index + 1),
++            "completion_tokens": 2,
++        }
++
++    monkeypatch.setattr(COMMON, "request_completion", fake_request)
++    result = COMMON.run_batch(
++        base_url="http://service",
++        request_count=16,
++        concurrency=4,
++        max_tokens=128,
++        include_content=False,
++    )
++
++    assert result["total_completion_tokens"] == 32
++    assert result["latency_p50_s"] == 8.5
++    assert result["latency_p95_s"] == 16.0
++    assert result["successes"] == 16
++    assert len(result["rows"]) == 16
++
++
++@pytest.mark.parametrize(
++    "overrides",
++    [
++        {"request_count": 0},
++        {"concurrency": 0},
++        {"max_tokens": 0},
++    ],
++)
++def test_run_batch_rejects_non_positive_dimensions(overrides):
++    arguments = {
++        "base_url": "http://service",
++        "request_count": 1,
++        "concurrency": 1,
++        "max_tokens": 1,
++        "include_content": False,
++    }
++    arguments.update(overrides)
++    with pytest.raises(ValueError, match="must be positive"):
++        COMMON.run_batch(**arguments)
++
++
++def test_service_summary_rejects_mismatched_protocols():
++    legacy = {"protocol": {"concurrency": 16}}
++    optimized = {"protocol": {"concurrency": 8}}
++    with pytest.raises(ValueError, match="different benchmark protocols"):
++        SUMMARY._validate_protocols(legacy, optimized)
+diff --git a/vllm_ascend/ops/fused_moe/token_dispatcher.py b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+index cf633e5a..c6cf6a91 100644
+--- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
++++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+@@ -424,13 +424,12 @@ class TokenDispatcherWithAllGather(MoETokenDispatcher[MoEAllGatherCombineMetadat
+             quant_mode=quant_mode,
+         )
+         expert_tokens = expert_tokens.to(torch.int64)
+-        group_list_type = self.group_list_type
+ 
+         return MoETokenDispatchOutput(
+             hidden_states=sorted_hidden_states,
+             dynamic_scale=dynamic_scale if with_quant else None,
+             group_list=expert_tokens,
+-            group_list_type=group_list_type,
++            group_list_type=self.group_list_type,
+             combine_metadata=MoEAllGatherCombineMetadata(
+                 topk_weights=topk_weights,
+                 expanded_row_idx=expanded_row_idx,
+-- 
+2.48.1.windows.1
+
